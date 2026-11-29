@@ -19,7 +19,8 @@ function el(tag, props = {}, ...children) {
   const n = document.createElement(tag);
   for (const [k, v] of Object.entries(props)) {
     if (k === "class") n.className = v;
-    else if (k.startsWith("aria-") || k === "role" || k === "title" || k === "style") n.setAttribute(k, v);
+    else if (k.startsWith("aria-") || k === "role" || k === "title") n.setAttribute(k, v);
+    else if (k === "style") n.style.cssText = v; // CSSOM write: the CSP (style-src 'self') blocks a style attribute
     else n[k] = v;
   }
   for (const c of children) if (c != null) n.append(c);
@@ -242,7 +243,7 @@ const METADATA_RETRY_MAX_MS = 30000;
 const METADATA_MUTATING_COMMANDS = new Set([
   "add", "remove", "rename", "set_policy", "recover", "keys_upgrade", "block_agents",
   "yolo_start", "yolo_end", "lease_grant", "lease_revoke", "lease_revoke_all",
-  "aws_add", "aws_add_sso", "aws_remove", "source_add", "source_retarget", "source_remove",
+  "aws_add", "aws_add_sso", "aws_import_sso", "source_add", "source_retarget", "source_remove",
   "init", "set_config", "sso_portal_add", "sso_portal_remove", "sso_portal_limit",
   "sso_logout", "paper_confirm", "profile_trust",
 ]);
@@ -2441,7 +2442,7 @@ function setSignIn(phase) {
     const n = me.profiles || 0;
     msg.textContent = n
       ? `Signed in to ${me.portal}. ${n} ${n === 1 ? "profile is" : "profiles are"} active for agents; the sign-in renews automatically ${limitWords(me.portal)}.`
-      : `Signed in to ${me.portal}. No profiles use this portal yet: add one with Add AWS profile.`;
+      : `Signed in to ${me.portal}. No profiles use this portal yet: add one with New profile.`;
     msg.className = "ok";
     $("signin-done").focus();
   }
@@ -3737,13 +3738,39 @@ $("signin-dialog").addEventListener("cancel", (e) => {
   cancelSignIn();
   $("signin-dialog").close();
 });
+// A YOLO record's `remaining` counts down on every read, so it stays out of this signature
+// (same reason as secretMetadataEntryKey). Every other sso_status/yolo_list field is an
+// absolute time, an id or a label, so a different signature means a real change.
+function runtimeAccessSignature() {
+  const yoloKey = (y) => JSON.stringify({
+    path: y.path, to: y.to, to_label: y.to_label, granted: y.granted, expires: y.expires,
+    covered: [...(y.covered || [])].sort(), added: [...(y.added || [])].sort(),
+  });
+  return JSON.stringify({
+    portals: ssoPortals,
+    registered: Object.entries(ssoRegistered).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+    yolos: Object.keys(yolos).sort().map((path) => [path, (yolos[path] || []).map(yoloKey).sort()]),
+    yoloError,
+  });
+}
 // Runtime access and sign-in state can change through the CLI or expiry.
+// Same rule as the live list refresh: compare before render and keep the user's place.
+// A panel the user is working in is left alone unless the runtime state really changed;
+// the detail dialog is redrawn only on a change, metadata only (no activity read, no draft rebuild).
 async function refreshRuntimeAccess() {
+  const before = runtimeAccessSignature();
   await loadSsoStatus();
   await loadYolos();
-  renderYoloBanner();
-  renderInspector();
-  if ($("detail-dialog").open) await renderDetail();
+  renderYoloBanner(); // its countdown must keep moving
+  const changed = runtimeAccessSignature() !== before;
+  const inspectorStale = changed || !$("inspector").contains(document.activeElement);
+  const detailStale = changed && $("detail-dialog").open;
+  if (inspectorStale || detailStale) {
+    const view = captureRefreshView();
+    if (inspectorStale) renderInspector({ background: true });
+    if (detailStale) await renderDetail({ metadataOnly: true });
+    restoreRefreshView(view);
+  }
   if (!$("view-secrets").hidden && !$("rows").contains(document.activeElement)) renderSecrets();
 }
 // ---------- foreground refresh listeners (regression-tested) ----------
