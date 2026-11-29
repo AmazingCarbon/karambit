@@ -35,6 +35,15 @@ All notable changes to Karambit are listed here. The format follows
   Failed YOLO queries report an error or unknown state instead of hiding active access.
 - Key inspectors and secret details show covering YOLO records with scoped End buttons and active
   override explanations, while keeping the stored access level visible.
+- App: the 60-second and window-focus runtime refresh no longer rebuilds the key panel while you work
+  in it and nothing changed. Keyboard focus and a pending "Who can use it" choice stay. When the
+  refresh does redraw the panel, it keeps keyboard focus and scroll position. An open temporary
+  access dialog is redrawn only when AWS sign-in or YOLO state changes. The refresh no longer reloads
+  its activity list; the list loads when the dialog opens.
+- App: font sizes and margins that the UI sets in script now apply on the Status view, the Settings
+  view (Project files) and the AWS profile test sign-in result. The app's content security policy
+  blocked them.
+- App: the message after an AWS sign-in with no profiles now names the real button, `New profile`.
 
 ### Changed
 
