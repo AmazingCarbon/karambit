@@ -1734,7 +1734,7 @@ fn one_line_error(error: impl std::fmt::Display) -> String {
 fn cmd_whoami(v: &mut Karambit, profile: Option<String>, machine: bool) -> Result<ExitCode> {
     let profile = profile.or_else(|| v.cfg.default_profile.clone());
     let Some(profile) = profile else {
-        cmd_aws(v, AwsCmd::List, machine)?;
+        let _ = cmd_aws(v, AwsCmd::List, machine)?; // the list is help text; the error below sets the exit code
         bail!("no profile or default configured; run: karambit config default-profile NAME (or karambit whoami NAME)");
     };
     let mut fix = format!("karambit aws add {profile} --force");
