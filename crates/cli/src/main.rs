@@ -34,8 +34,10 @@ Everyday:
   add       Add or overwrite a secret (human-only)
   get       Copy a secret (human-only)
   rm        Delete secrets (human-only)
+  mv        Rename a secret or move a folder (human-only)
   policy    Change a secret's access level (relaxing is human-only)
   lease     Grant (human-only), list or revoke temporary agent access
+  yolo      Start (human-only), end or list folder YOLO access
   block     Block agents now: all agent requests refused (human-only)
   unblock   Unblock agents (human-only)
   status    Show vault, helper and caller status
@@ -140,7 +142,7 @@ enum Cmd {
     AwsWhoami { profile: String, context: String, fix: String },
     /// Move a project's .env files into the vault and leave a value-free .env.schema (human-only).
     #[command(alias = "eat", args_conflicts_with_subcommands = true,
-        long_about = "Move a project's plaintext .env files into the vault.\n\nSecrets are stored one by one at the access you choose; the original files are archived whole (Only me + Touch ID) and then deleted. A value-free .env.schema (varlock @env-spec format) takes their place, and package.json dev/start/test/build scripts are prefixed with `karambit run --`, so `npm run dev` keeps working.\n\n`karambit secure rebuild` puts the original files back.\n\nExamples:\n  karambit secure --dry-run\n  karambit secure ~/code/myapp --access agents-touch\n  karambit eat .\n  karambit secure rebuild")]
+        long_about = "Move a project's plaintext .env files into the vault.\n\nSecrets are stored one by one at the access you choose; the original files are archived whole (Only me + Touch ID) and then deleted. A value-free .env.schema (varlock @env-spec format) takes their place, and package.json dev/start/serve/test/build/preview scripts are prefixed with `karambit run --`, so `npm run dev` keeps working.\n\n`karambit secure rebuild` puts the original files back.\n\nExamples:\n  karambit secure --dry-run\n  karambit secure ~/code/myapp --access agents-touch\n  karambit eat .\n  karambit secure rebuild")]
     Secure(secure::SecureArgs),
     /// Manage backend source bindings (human-only). Beta: may change between versions.
     Source { #[command(subcommand)] cmd: source::SourceCmd },
@@ -198,7 +200,7 @@ enum Cmd {
     List {
         /// Glob filter, e.g. 'stripe/*' (quote it so the shell doesn't expand it).
         pattern: Option<String>,
-        /// Short output for agents: `name<TAB>access[<TAB>lease <who> <left>]`; with --json, [{name,access}].
+        /// Short output for agents: `name<TAB>access`, plus one `<TAB>lease <who> <left>` field per active lease; with --json, [{name,access,lease?,leases?}].
         #[arg(long)]
         brief: bool,
     },
@@ -809,7 +811,7 @@ fn refusal_for(v: &Karambit, refs: &[String], command: &[String]) -> explain::Re
     explain::explain_for(&v.caller, &v.cfg, &items, &v.leases(), refs, &cwd, pinned, &sso, program.as_deref(), script.as_deref())
 }
 
-/// `ls --brief`: `name<TAB>access`, plus `<TAB>lease <who> <left>` when one is held.
+/// `ls --brief`: `name<TAB>access`, plus one `<TAB>lease <who> <left>` field per grantee.
 fn brief_text(items: &[karambit_core::SecretMeta]) -> String {
     if items.is_empty() { eprintln!("no secrets match"); }
     items.iter().map(|m| {
@@ -820,7 +822,7 @@ fn brief_text(items: &[karambit_core::SecretMeta]) -> String {
     }).collect()
 }
 
-/// `ls --brief --json`: `[{name, access, lease?:{to, left_s}}]`.
+/// `ls --brief --json`: `[{name, access, lease?:{to, left_s}, leases?:[{to, left_s}]}]`; `lease` is the one that ends first.
 fn brief_json(items: &[karambit_core::SecretMeta]) -> serde_json::Value {
     json!(items.iter().map(|m| {
         let mut j = json!({"name": m.name, "access": explain::level(m.tier, m.agent_allowed, m.public)});
@@ -2071,8 +2073,8 @@ environment, and karambit replaces any value in its output with [REDACTED:name].
     let w = AGENT_COMMANDS.iter().map(|(c, _)| c.len()).max().unwrap_or(0);
     for (c, what) in AGENT_COMMANDS { s.push_str(&format!("  {c:<w$}  {what}\n")); }
     s.push_str("\nAccess (ls): public, agents = use now; agents-touch = needs temporary access from the user;\n\
-me-touch = never. Never print, encode, copy or send a secret value. get, add, rm, lease grant,\n\
-block, unblock and relaxing policy are human-only.\n\n\
+me-touch = never. Never print, encode, copy or send a secret value. get, add, rm, mv,\n\
+lease grant, yolo start, block, unblock and relaxing policy are human-only.\n\n\
 Refused or failed before CMD started: exit 125, reason on stderr. With --json (or\n\
 KARAMBIT_FORMAT=json): {\"error\":{code,next,retry,actor,ask_user?,blockers?}}.\n\
 retry: no = change something first; once = one more try; after_user = wait for the user.\n\
