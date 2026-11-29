@@ -26,6 +26,16 @@ All notable changes to Karambit are listed here. The format follows
 - App: an Edit button for secrets (name, value and access) and "Rename or move" in the folder menu.
 - App: the secret list refreshes by itself every 2 seconds while the window is visible, so changes
   made from the CLI show without a restart. A failed read keeps the last list and retries with back-off.
+- `install.sh` runs a preflight before any build step. It checks Rust (against the minimum version),
+  Swift, `codesign`, and Node and npm for the app, and lists every problem with its fix.
+  `./install.sh --check` runs only the preflight and builds and writes nothing.
+  `./install.sh --help` prints the usage.
+- `./install.sh --cli-only` installs the CLI and the helper without the app and without Node.
+  It does not build or update the app, so the preflight refuses it when the app is installed:
+  the app would stay on the old build while the CLI, the daemon and the helper change.
+- `install.sh` prints the `~/.zshrc` line to add when the bin directory is not on `PATH`.
+  It does not edit shell files.
+- `rust-version = "1.95"` in the three `Cargo.toml` files. The code uses `try_update`, stable since Rust 1.95.
 
 ### Fixed
 

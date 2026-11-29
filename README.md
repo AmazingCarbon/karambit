@@ -34,14 +34,27 @@ for what this protects and what it does not.
 
 ## Install
 
-You need git, Rust, the Xcode command line tools (Swift) and Node. `npm ci` needs network access.
-Run `install.sh` from a plain terminal, not from an agent session.
+You need git, Rust 1.95 or later, the Xcode command line tools (Swift) and, for the desktop app only, Node.
+`npm ci` needs network access. Run `install.sh` from a plain terminal, not from an agent session.
 
 ```sh
 git clone https://github.com/AmazingCarbon/karambit && cd karambit
+./install.sh --check     # checks the tools; builds and writes nothing
 ./install.sh             # installs the CLI in ~/.local/bin and the app in ~/Applications
 karambit init --paper    # makes a paper backup key
 ```
+
+`install.sh` checks the tools before it builds anything. It lists every problem with the command that
+fixes it, and it exits without a change when one is missing. It reads the minimum Rust version
+from the `rust-version` field in the `Cargo.toml` files.
+
+To install the CLI and the helper without the app, run `./install.sh --cli-only`. It needs no Node.
+It does not build or update the app. So it refuses to run when `~/Applications/Karambit.app` exists:
+the installed app would stay on the old build while the CLI, the daemon and the helper change.
+Run `./install.sh` instead, or remove the app first.
+
+If `~/.local/bin` is not on your `PATH`, `install.sh` prints the line to add to `~/.zshrc` and the
+full path of the next command. It does not edit your shell files. Open a new terminal after you add the line.
 
 Write the backup key on paper and keep it somewhere safe. Karambit shows it once and asks you to
 type it again to confirm. `karambit recover` uses this key if you lose access to your Touch ID keys.
