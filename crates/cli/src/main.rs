@@ -550,11 +550,17 @@ enum RequestCmd {
 
 #[derive(Subcommand)]
 enum LeaseCmd {
-    /// Grant temporary access with Touch ID (human-only, globs ok).
-    #[command(long_about = "Let agents use Agents · Touch ID secrets without a prompt for a while (human-only, one Touch ID).\n\nExample:\n  karambit lease grant stripe/live-key --to claude --hours 2 --cwd ~/code/myapp")]
+    /// Grant temporary access with Touch ID (human-only, globs ok, or a whole SSO portal).
+    #[command(long_about = "Let agents use Agents · Touch ID secrets without a prompt for a while (human-only, one Touch ID). With --portal, one grant covers every profile of a signed-in AWS SSO portal.\n\nExamples:\n  karambit lease grant stripe/live-key --to claude --hours 2 --cwd ~/code/myapp\n  karambit lease grant --portal main --to claude --hours 2 --cwd ~/code/myapp\n  karambit lease grant --portal main --account 111111111111 --to claude --hours 2")]
     Grant {
         /// Secret names or globs.
         patterns: Vec<String>,
+        /// Every profile of this signed-in AWS SSO portal (except Public ones), instead of names. A snapshot: profiles added later are not included.
+        #[arg(long, conflicts_with = "patterns")]
+        portal: Option<String>,
+        /// With --portal: only the profiles in these AWS account ids (repeat the option, or separate with commas).
+        #[arg(long = "account", value_name = "ID", value_delimiter = ',', requires = "portal")]
+        accounts: Vec<String>,
         /// Hours until it expires (max 168). Fractions ok: 0.5 = 30 min.
         #[arg(long, default_value_t = 3.0)]
         hours: f64,
@@ -1510,14 +1516,18 @@ fn dispatch(cli: Cli, mut v: Karambit) -> Result<ExitCode> {
             else if ys.is_empty() { println!("no active YOLO access"); }
             else { for y in ys { println!("{}/  YOLO  {}  {} left", y.path, y.to_label, dur(y.remaining)); } }
         }
-        Cmd::Lease { cmd: LeaseCmd::Grant { patterns, hours, to, cwd, cmd, script, max_uses } } => {
+        Cmd::Lease { cmd: LeaseCmd::Grant { patterns, portal, accounts, hours, to, cwd, cmd, script, max_uses } } => {
             let g = karambit_core::lease::Grantee::parse(&to)?;
             let cmds = karambit_core::lease::command_bindings(&cmd, &script, &std::env::current_dir()?)?;
             let scope = karambit_core::daemon::Scope { cwd, cmds, max_uses };
-            let got = v.grant_lease(&patterns, &g, hours, &scope)?;
-            for l in got {
-                let sc = if l.scope.is_empty() { String::new() } else { format!(" [{}]", l.scope.label()) };
-                println!("leased {} to {}{sc} until {} ({})", l.info.name, l.info.to_label, when(l.info.expires), dur(l.info.remaining));
+            if let Some(portal) = portal {
+                portal_grant(&v, &portal, &accounts, &g, hours, &scope, cli.json)?;
+            } else {
+                let got = v.grant_lease(&patterns, &g, hours, &scope)?;
+                for l in got {
+                    let sc = if l.scope.is_empty() { String::new() } else { format!(" [{}]", l.scope.label()) };
+                    println!("leased {} to {}{sc} until {} ({})", l.info.name, l.info.to_label, when(l.info.expires), dur(l.info.remaining));
+                }
             }
         }
         Cmd::Lease { cmd: LeaseCmd::List } => {
@@ -1789,6 +1799,44 @@ fn request_call<T>(r: Result<T>) -> Result<T> {
     r.map_err(|e| if e.to_string().starts_with("bad request") {
         anyhow::anyhow!("the running karambit daemon is older than this command; ask the user to reinstall or restart karambit")
     } else { e })
+}
+
+/// A daemon older than this command answers the portal grant requests with `bad request`.
+/// The user runs this command, so the text says what the user does (not `request_call`'s agent text).
+fn portal_call<T>(r: Result<T>) -> Result<T> {
+    r.map_err(|e| if e.to_string().starts_with("bad request") {
+        anyhow::anyhow!("the running karambit daemon is older than this command; restart it with `karambit daemon stop`, or reinstall karambit")
+    } else { e })
+}
+
+/// `karambit lease grant --portal NAME`: show the list the daemon resolved, then grant exactly that list.
+fn portal_grant(v: &Karambit, portal: &str, accounts: &[String], g: &karambit_core::lease::Grantee, hours: f64, scope: &karambit_core::daemon::Scope, json: bool) -> Result<()> {
+    let view = portal_call(v.portal_grant_preview(portal, accounts, g, hours, scope))?;
+    if json { print_json(&json!(view)); } else {
+        let n = view.profiles.len();
+        let chosen = match view.accounts.len() { 0 => String::new(), 1 => format!(", account {}", view.accounts[0]), _ => format!(", accounts {}", view.accounts.join(", ")) };
+        println!("portal {} ({}, {}){chosen}: {n} profile{}", view.portal, view.start_url, view.region, if n == 1 { "" } else { "s" });
+        let rows: Vec<(&str, String, &str)> = view.profiles.iter().map(|p| (p.name.as_str(), format!("{} / {}", p.account, p.role), explain::level_label(explain::level(p.tier, p.agent_allowed, false)))).collect();
+        let (name_w, acct_w) = (rows.iter().map(|r| r.0.chars().count()).max().unwrap_or(0), rows.iter().map(|r| r.1.chars().count()).max().unwrap_or(0));
+        for (name, acct, level) in &rows { println!("  {name:<name_w$}   {acct:<acct_w$}   {level}"); }
+        if !view.skipped_public.is_empty() { println!("  not included (Public, no access is needed): {}", view.skipped_public.join(", ")); }
+        println!("  to:      {}", view.grantee_label);
+        println!("  access:  {}h, limits: {}", view.hours, if view.scope_label.is_empty() { "no limits" } else { &view.scope_label });
+        println!("  ends:    {} ({})", when(view.expires), dur(view.expires.saturating_sub(karambit_core::store::now())));
+        println!("  A snapshot: profiles that you add or import later are not included.");
+        // A summary prompt does not list the profile names: the human reads them above.
+        if !view.names_in_prompt { println!("The Touch ID prompt does not list the names. Read the list above before you approve."); }
+        println!("Touch ID will show: \"{}\" for \"{}\"", view.prompt, view.grantee_label);
+    }
+    let leases = portal_call(v.grant_portal_lease(&view.portal, &view.accounts, &view.grantee, view.hours, &view.scope, &view.digest))?;
+    if json { print_json(&json!(leases)); } else {
+        let Some(first) = leases.first() else { bail!("the daemon returned no leases") };
+        let sc = if first.scope.is_empty() { String::new() } else { format!(" [{}]", first.scope.label()) };
+        println!("leased {} profile{} of portal {} to {}{sc} until {} ({})", leases.len(), if leases.len() == 1 { "" } else { "s" }, view.portal, first.info.to_label, when(first.info.expires), dur(first.info.remaining));
+        println!("Profiles that you add or import later are not covered. Run the command again for them.");
+        println!("See it with: karambit lease ls");
+    }
+    Ok(())
 }
 
 fn answer_names(a: &serde_json::Value) -> Vec<String> {
