@@ -34,6 +34,8 @@ All notable changes to Karambit are listed here. The format follows
 - `install.sh` prints the `~/.zshrc` line to add when the bin directory is not on `PATH`.
   It does not edit shell files.
 - `rust-version = "1.95"` in the three `Cargo.toml` files. The code uses `try_update`, stable since Rust 1.95.
+- App: the secret list refreshes by itself every 2 seconds while the window is visible, so changes
+  made from the CLI show without a restart. A failed read keeps the last list and retries with back-off.
 
 ### Fixed
 
@@ -52,6 +54,10 @@ All notable changes to Karambit are listed here. The format follows
   Background refresh does not replay list, panel or existing access-row entrances. Reduce Motion disables motion.
 - Granting a lease to one agent no longer replaces another agent's lease on the same secret.
   `karambit ls --json` and `brief` list every lease (`leases`); `lease` stays as the one that ends first.
+- App: the AWS page shows one portal at a time. A rail lists the portals, and the selected portal has its
+  own Sign in, Sign out and Import roles buttons and a single signed-out note.
+- App: an AWS profile's details and its test result show the stored account name next to the account
+  number. Action labels no longer end in an ellipsis.
 
 ## [0.1.0] - 2026-10-29
 
