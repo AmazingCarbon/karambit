@@ -24,7 +24,7 @@ enum AgentsCmd { Discover }
     help_template = r#"{about-with-newline}
 {usage-heading} {usage}
 
-Agents can use: run, ls, aws PROFILE, call, status, lease ls, env check, ref check,
+Agents can use: run, ls, aws PROFILE, call, request, status, lease ls, env check, ref check,
 secure --dry-run, doctor. Agent guide: `karambit help agent`.
 
 Everyday:
@@ -40,6 +40,7 @@ Everyday:
   unblock   Unblock agents (human-only)
   status    Show vault, helper and caller status
   call      Call a fixed tool; the credential stays in karambit
+  request   Ask the user for temporary access; approve or deny is human-only
 
 AWS:
   aws       Run with a profile, or manage profiles
@@ -142,6 +143,10 @@ enum Cmd {
     #[command(alias = "eat", args_conflicts_with_subcommands = true,
         long_about = "Move a project's plaintext .env files into the vault.\n\nSecrets are stored one by one at the access you choose; the original files are archived whole (Only me + Touch ID) and then deleted. A value-free .env.schema (varlock @env-spec format) takes their place, and package.json dev/start/test/build scripts are prefixed with `karambit run --`, so `npm run dev` keeps working.\n\n`karambit secure rebuild` puts the original files back.\n\nExamples:\n  karambit secure --dry-run\n  karambit secure ~/code/myapp --access agents-touch\n  karambit eat .\n  karambit secure rebuild")]
     Secure(secure::SecureArgs),
+    /// Ask the user for temporary access (agents); list, approve or deny requests (human-only).
+    #[command(args_conflicts_with_subcommands = true,
+        long_about = "Ask the user for temporary access to exact secret names (agents), or list, approve and deny requests (human-only).\n\nNames are exact: no globs, and no free text can be attached. The user sees the secret names, the requesting agent and the limits, and approves with one Touch ID in the Karambit app or with `karambit request approve ID` in a plain terminal. A request expires after 10 minutes. Approval makes a temporary access for your own session; `--wait` blocks until the user answers.\n\nExamples:\n  karambit request stripe/live-key --hours 1 --cwd . --wait\n  karambit request status ID\n  karambit request ls\n  karambit request approve ID")]
+    Request(RequestArgs),
     /// Manage backend source bindings (human-only). Beta: may change between versions.
     Source { #[command(subcommand)] cmd: source::SourceCmd },
     /// Discover installed agent harnesses without executing them.
@@ -498,6 +503,47 @@ enum YoloCmd {
     /// List active YOLO access. Use --json for machine-readable output.
     #[command(name = "ls", alias = "list")]
     List,
+}
+
+#[derive(clap::Args)]
+struct RequestArgs {
+    #[command(subcommand)]
+    cmd: Option<RequestCmd>,
+    /// Exact secret names (no globs).
+    names: Vec<String>,
+    /// Hours until the access expires (max 168). Fractions ok.
+    #[arg(long, default_value_t = 3.0)]
+    hours: f64,
+    /// Only when your working directory is under this path.
+    #[arg(long)]
+    cwd: Option<String>,
+    /// Only these programs (same rules as `lease grant --cmd`).
+    #[arg(long = "cmd", value_delimiter = ',')]
+    only: Vec<String>,
+    /// With an interpreter --cmd: only these script files.
+    #[arg(long, value_delimiter = ',')]
+    script: Vec<String>,
+    /// End after this many uses.
+    #[arg(long, alias = "max-uses")]
+    uses: Option<u32>,
+    /// Wait until the user approves or denies, or the request expires. With --json, stdout carries two JSON documents: the filed request, then the result.
+    #[arg(long)]
+    wait: bool,
+}
+
+#[derive(Subcommand)]
+enum RequestCmd {
+    /// Show the state of your request.
+    Status { id: String },
+    /// Withdraw your pending request.
+    Cancel { id: String },
+    /// List pending requests (human-only).
+    #[command(name = "ls", alias = "list")]
+    List,
+    /// Approve a request with Touch ID (human-only).
+    Approve { id: String },
+    /// Deny a request (human-only).
+    Deny { id: String },
 }
 
 #[derive(Subcommand)]
@@ -1204,6 +1250,10 @@ fn command_verb(cmd: &Cmd) -> Option<Verb> {
         Cmd::Profile { .. } => Some(Verb::ProfileTrust),
         Cmd::Secure(a) if a.cmd.is_none() && a.dry_run => None,
         Cmd::Secure(a) => Some(if a.cmd.is_some() { Verb::Get } else { Verb::Add }),
+        Cmd::Request(a) => match &a.cmd {
+            Some(RequestCmd::List | RequestCmd::Approve { .. } | RequestCmd::Deny { .. }) => Some(Verb::LeaseGrant),
+            Some(RequestCmd::Status { .. } | RequestCmd::Cancel { .. }) | None => None,
+        },
         Cmd::Kill(_) => Some(Verb::Kill),
         Cmd::Revive(_) => Some(Verb::Revive),
         Cmd::Source { cmd } => Some(cmd.verb()),
@@ -1251,6 +1301,7 @@ fn dispatch(cli: Cli, mut v: Karambit) -> Result<ExitCode> {
     let revive = matches!(&cli.cmd, Cmd::Revive(_));
     match cli.cmd {
         Cmd::Secure(args) => return secure::run(&v, args, cli.json),
+        Cmd::Request(args) => return cmd_request(&v, args, cli.json),
         Cmd::Profile { cmd: ProfileCmd::Trust { path } } => {
             let path = std::env::current_dir()?.join(path);
             let response = karambit_core::daemon::request(&v.paths, &karambit_core::daemon::Req::ProfileTrust {
@@ -1731,6 +1782,139 @@ fn one_line_error(error: impl std::fmt::Display) -> String {
     cli_error(error).split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// A daemon older than this command answers an unknown request with `bad request`.
+fn request_call<T>(r: Result<T>) -> Result<T> {
+    r.map_err(|e| if e.to_string().starts_with("bad request") {
+        anyhow::anyhow!("the running karambit daemon is older than this command; ask the user to reinstall or restart karambit")
+    } else { e })
+}
+
+fn answer_names(a: &serde_json::Value) -> Vec<String> {
+    a["names"].as_array().map(|n| n.iter().filter_map(|n| n.as_str().map(str::to_owned)).collect()).unwrap_or_default()
+}
+
+fn lease_lines(leases: &[karambit_core::daemon::LeaseView]) {
+    for l in leases {
+        let sc = if l.scope.is_empty() { String::new() } else { format!(" [{}]", l.scope.label()) };
+        println!("leased {} to {}{sc} until {} ({})", l.info.name, l.info.to_label, when(l.info.expires), dur(l.info.remaining));
+    }
+}
+
+/// `karambit request`: agents file, check and withdraw; the user lists, approves and denies.
+fn cmd_request(v: &Karambit, args: RequestArgs, json: bool) -> Result<ExitCode> {
+    match args.cmd {
+        Some(RequestCmd::Status { id }) => {
+            let a = request_call(v.access_request_status(&id))?;
+            if json { print_json(&a); } else {
+                let state = a["state"].as_str().unwrap_or("?");
+                let label = a["scope_label"].as_str().unwrap_or("");
+                let sc = if label.is_empty() { String::new() } else { format!("; {label}") };
+                let mut s = format!("request {}: {state} ({}; {}h{sc})", a["id"].as_str().unwrap_or(&id), answer_names(&a).join(", "), a["hours"].as_f64().unwrap_or(0.0));
+                if state == "pending" { s.push_str(&format!(" expires in {}", dur(a["remaining"].as_u64().unwrap_or(0)))); }
+                println!("{s}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Some(RequestCmd::Cancel { id }) => {
+            let a = request_call(v.access_request_cancel(&id))?;
+            if json { print_json(&a); } else { println!("request {} canceled", a["id"].as_str().unwrap_or(&id)); }
+            Ok(ExitCode::SUCCESS)
+        }
+        Some(RequestCmd::List) => {
+            let views = request_call(v.access_requests())?;
+            if json { print_json(&json!(views)); }
+            else if views.is_empty() { println!("no pending access requests"); }
+            else {
+                for r in &views {
+                    let who = format!("{} (pid {})", r.requester.kind.as_deref().unwrap_or("agent"), r.requester.pid);
+                    println!("{}  {who}  {} secret{}  {}h  expires in {}", r.id, r.secrets.len(), if r.secrets.len() == 1 { "" } else { "s" }, r.hours, dur(r.remaining));
+                }
+                println!("karambit request approve ID | deny ID");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Some(RequestCmd::Approve { id }) => {
+            let views = request_call(v.access_requests())?;
+            let Some(r) = views.iter().find(|r| r.id == id) else { bail!("no pending access request with that id (see `karambit request ls`)") };
+            if json { print_json(&json!(r)); } else {
+                println!("request {} from {} (pid {}, session {})", r.id, r.requester.kind.as_deref().unwrap_or("agent"), r.requester.pid, r.requester.session);
+                if let Some(c) = &r.requester.cwd { println!("  folder:  {c}"); }
+                if !r.requester.chain.is_empty() { println!("  process: {}", r.requester.chain.join(" > ")); }
+                println!("  secrets:");
+                for s in &r.secrets { println!("    {}   {}", s.name, explain::level_label(explain::level(s.tier, s.agent_allowed, false))); }
+                println!("  access:  {}h, limits: {}", r.hours, if r.scope_label.is_empty() { "no limits" } else { &r.scope_label });
+                println!("  expires in {}", dur(r.remaining));
+                println!("Touch ID will show: \"{}\" for \"{}\"", r.prompt, r.grantee_label);
+            }
+            let a = request_call(v.access_request_decide(&id, true))?;
+            if json { print_json(&a); } else {
+                let leases: Vec<karambit_core::daemon::LeaseView> = serde_json::from_value(a["leases"].clone())?;
+                lease_lines(&leases);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Some(RequestCmd::Deny { id }) => {
+            let a = request_call(v.access_request_decide(&id, false))?;
+            if json { print_json(&a); } else { println!("request {id} denied"); }
+            Ok(ExitCode::SUCCESS)
+        }
+        None => {
+            if args.names.is_empty() { bail!("name at least one secret, or use `karambit request ls`"); }
+            let cmds = karambit_core::lease::command_bindings(&args.only, &args.script, &std::env::current_dir()?)?;
+            let scope = karambit_core::daemon::Scope { cwd: args.cwd, cmds, max_uses: args.uses };
+            let mut a = request_call(v.access_request(&args.names, args.hours, &scope))?;
+            let (id, names, remaining) = (a["id"].as_str().unwrap_or_default().to_string(), answer_names(&a), a["remaining"].as_u64().unwrap_or(600));
+            let label = a["scope_label"].as_str().unwrap_or("");
+            let sc = if label.is_empty() { String::new() } else { format!(" [{label}]") };
+            let first = format!("request {id} filed: {} for {}h{sc}", names.join(", "), a["hours"].as_f64().unwrap_or(args.hours));
+            let second = format!("tell the user: approve it in the Karambit app, or run `karambit request approve {id}` in a plain terminal (expires in {})", dur(remaining));
+            // The filed request goes out first in every mode, so the agent can tell the user which one to approve.
+            if json {
+                let argv: Vec<String> = ["karambit", "request", "approve", &id].iter().map(|s| s.to_string()).collect();
+                a["ask_user"] = json!({"shell": explain::shell_quote(&argv), "argv": argv});
+                print_json(&a);
+            } else if args.wait { eprintln!("{first}\n{second}"); }
+            else { println!("{first}\n{second}"); }
+            if args.wait { return request_wait(v, &id, names, remaining, json); }
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+/// Poll the request every 2 seconds (never one long daemon call) until the user answers
+/// or it expires. Denied, failed and expired end as a refusal (exit 125).
+fn request_wait(v: &Karambit, id: &str, names: Vec<String>, remaining: u64, json: bool) -> Result<ExitCode> {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(remaining + 60);
+    let expired = |names: Vec<String>| -> Result<ExitCode> {
+        Err(explain::Refused(explain::Refusal::new(explain::Code::RequestExpired, names, format!("access request {id} expired: the user did not answer in time"),
+            "tell the user; file it again only when they are there to answer. Never loop")).into())
+    };
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let a = match request_call(v.access_request_status(id)) {
+            Ok(a) => a,
+            Err(e) if e.to_string() == "no such access request" => return expired(names),
+            Err(e) => return Err(e),
+        };
+        match a["state"].as_str().unwrap_or("") {
+            "pending" if std::time::Instant::now() < end => continue,
+            "pending" | "expired" => return expired(names),
+            "approved" => {
+                if json { print_json(&a); } else {
+                    println!("approved: temporary access to {} for {}h", answer_names(&a).join(", "), a["hours"].as_f64().unwrap_or(0.0));
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+            "denied" => return Err(explain::Refused(explain::Refusal::new(explain::Code::RequestDenied, names, format!("the user denied access request {id}"),
+                "don't file it again; tell the user what you need and why")).into()),
+            "failed" => return Err(explain::Refused(explain::Refusal::new(explain::Code::RequestDenied, names,
+                format!("the approval of access request {id} did not complete (Touch ID was canceled, or a secret or limit changed)"),
+                "tell the user; file a new request only if they ask")).into()),
+            _ => bail!("the karambit daemon answered with a state this command does not know"),
+        }
+    }
+}
+
 fn cmd_whoami(v: &mut Karambit, profile: Option<String>, machine: bool) -> Result<ExitCode> {
     let profile = profile.or_else(|| v.cfg.default_profile.clone());
     let Some(profile) = profile else {
@@ -2059,6 +2243,7 @@ const AGENT_COMMANDS: &[(&str, &str)] = &[
     ("karambit run -e VAR=ns/name -- CMD...", "run CMD with a secret in $VAR"),
     ("karambit run -- CMD...", "secrets from ./.karambit.env or ./.env.schema"),
     ("karambit aws PROFILE -- aws ...", "AWS (profiles: karambit aws ls)"),
+    ("karambit request NAME... --wait", "ask the user for temporary access"),
     ("karambit call --list", "fixed tools; the credential stays in karambit"),
     ("karambit status", "are you detected as an agent? blocked?"),
 ];
@@ -2071,7 +2256,8 @@ environment, and karambit replaces any value in its output with [REDACTED:name].
     let w = AGENT_COMMANDS.iter().map(|(c, _)| c.len()).max().unwrap_or(0);
     for (c, what) in AGENT_COMMANDS { s.push_str(&format!("  {c:<w$}  {what}\n")); }
     s.push_str("\nAccess (ls): public, agents = use now; agents-touch = needs temporary access from the user;\n\
-me-touch = never. Never print, encode, copy or send a secret value. get, add, rm, lease grant,\n\
+me-touch = only with temporary access. Ask for it: karambit request (the user approves).\n\
+Never print, encode, copy or send a secret value. get, add, rm, lease grant, request approve,\n\
 block, unblock and relaxing policy are human-only.\n\n\
 Refused or failed before CMD started: exit 125, reason on stderr. With --json (or\n\
 KARAMBIT_FORMAT=json): {\"error\":{code,next,retry,actor,ask_user?,blockers?}}.\n\
@@ -2104,6 +2290,31 @@ mod tests {
             let parsed = Cli::try_parse_from([vec!["karambit"], args].concat()).unwrap();
             assert!(command_verb(&parsed.cmd).is_none());
         }
+    }
+
+    #[test]
+    fn request_cli_shape_and_fence() {
+        let request = |args: &[&str]| match Cli::try_parse_from([&["karambit", "request"], args].concat()).map(|c| c.cmd) {
+            Ok(Cmd::Request(a)) => a,
+            _ => unreachable!(),
+        };
+        let a = request(&["a/b", "c/d", "--hours", "2", "--cwd", ".", "--cmd", "curl", "--uses", "3", "--wait"]);
+        assert!(a.cmd.is_none() && a.wait);
+        assert_eq!((a.names, a.hours, a.cwd, a.only, a.script, a.uses), (vec!["a/b".to_string(), "c/d".into()], 2.0, Some(".".to_string()), vec!["curl".to_string()], vec![], Some(3)));
+        assert_eq!(request(&["a/b", "--max-uses", "4"]).uses, Some(4));
+        let bare = request(&["a/b"]);
+        assert_eq!((bare.hours, bare.wait), (3.0, false));
+        for args in [&["status", "X"][..], &["cancel", "X"], &["a/b"]] {
+            assert_eq!(command_verb(&Cli::try_parse_from([&["karambit", "request"], args].concat()).unwrap().cmd), None, "{args:?}");
+        }
+        for args in [&["ls"][..], &["approve", "X"], &["deny", "X"]] {
+            assert_eq!(command_verb(&Cli::try_parse_from([&["karambit", "request"], args].concat()).unwrap().cmd), Some(Verb::LeaseGrant), "{args:?}");
+        }
+        assert!(Cli::try_parse_from(["karambit", "request", "ls", "--json"]).unwrap().json);
+        assert!(Cli::try_parse_from(["karambit", "request", "ls", "--hours", "2"]).is_err());
+        let guide = agent_guide();
+        assert!(guide.len() < 3200, "{}", guide.len());
+        for needle in ["karambit request", "request_denied", "request_expired"] { assert!(guide.contains(needle), "guide lacks {needle}"); }
     }
 
     #[test]
@@ -2207,6 +2418,9 @@ mod tests {
             (Verb::Get, vec!["get", "test/bio", "--stdout"]),
             (Verb::LeaseGrant, vec!["lease", "grant", "test/bio"]),
             (Verb::LeaseGrant, vec!["yolo", "start", "test", "--to", "pi", "--hours", "6"]),
+            (Verb::LeaseGrant, vec!["request", "ls"]),
+            (Verb::LeaseGrant, vec!["request", "approve", "000000000000"]),
+            (Verb::LeaseGrant, vec!["request", "deny", "000000000000"]),
             (Verb::KeysUpgrade, vec!["keys", "upgrade"]),
             (Verb::HelperPin, vec!["helper", "pin"]),
             (Verb::Recover, vec!["recover"]),

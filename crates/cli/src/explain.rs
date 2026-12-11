@@ -30,6 +30,10 @@ pub enum Code {
     NeedsLease,
     /// A temporary access exists but is for someone else, a different folder or program, or used up.
     LeaseMismatch,
+    /// The user denied an access request, or the approval did not complete.
+    RequestDenied,
+    /// An access request got no answer before it expired.
+    RequestExpired,
     /// `karambit kill` stopped this agent, session or all agents.
     Killed,
     /// A rule in config.json policy denies this (see `karambit policy show`).
@@ -93,7 +97,7 @@ pub struct Refusal {
 impl Code {
     /// Every code, in the order `karambit help agent` lists them.
     pub const ALL: &'static [Code] = &[
-        Code::NotFound, Code::HumanOnly, Code::NeedsLease, Code::LeaseMismatch, Code::SsoSignedOut,
+        Code::NotFound, Code::HumanOnly, Code::NeedsLease, Code::LeaseMismatch, Code::RequestDenied, Code::RequestExpired, Code::SsoSignedOut,
         Code::PolicyDenied, Code::Killed, Code::NotPinned, Code::ProfileUntrusted, Code::NoProfile,
         Code::BadEnvFile, Code::Usage, Code::DaemonUnavailable, Code::LaunchFailed, Code::Refused,
     ];
@@ -105,6 +109,8 @@ impl Code {
             Code::HumanOnly => ("Only me · Touch ID, or a human-only command", "ask the user to run it"),
             Code::NeedsLease => ("Agents · Touch ID, no temporary access", "ask the user to run `ask_user`"),
             Code::LeaseMismatch => ("temporary access exists but not for this agent, folder or program, or used up", "ask the user to run `ask_user`"),
+            Code::RequestDenied => ("the user denied your access request", "don't ask again; tell the user"),
+            Code::RequestExpired => ("your access request got no answer in time", "tell the user; never loop"),
             Code::SsoSignedOut => ("AWS SSO portal signed out", "ask the user to sign in; not a lease problem"),
             Code::PolicyDenied => ("a policy rule denies it", "tell the user; only they change rules"),
             Code::Killed => ("the user blocked agents", "stop and tell the user"),
@@ -124,7 +130,7 @@ impl Code {
         match self {
             Code::NotFound | Code::NoProfile | Code::BadEnvFile | Code::Usage | Code::LaunchFailed => (Retry::No, Actor::Agent),
             Code::NeedsLease | Code::LeaseMismatch | Code::SsoSignedOut | Code::ProfileUntrusted => (Retry::AfterUser, Actor::User),
-            Code::HumanOnly | Code::PolicyDenied | Code::Killed | Code::NotPinned | Code::Refused => (Retry::No, Actor::User),
+            Code::HumanOnly | Code::PolicyDenied | Code::Killed | Code::NotPinned | Code::Refused | Code::RequestDenied | Code::RequestExpired => (Retry::No, Actor::User),
             Code::DaemonUnavailable => (Retry::Once, Actor::Agent),
         }
     }
@@ -135,6 +141,8 @@ impl Code {
             Code::HumanOnly => "human_only",
             Code::NeedsLease => "needs_lease",
             Code::LeaseMismatch => "lease_mismatch",
+            Code::RequestDenied => "request_denied",
+            Code::RequestExpired => "request_expired",
             Code::Killed => "killed",
             Code::PolicyDenied => "policy_denied",
             Code::NotPinned => "not_pinned",
@@ -328,12 +336,14 @@ pub fn explain_for(caller: &Caller, cfg: &Config, items: &[SecretMeta], leases: 
     }
     if agent.is_some() {
         let mut human = Vec::new();
+        let mut retired = Vec::new();
         let mut needs = Vec::new();
         let mut mismatch = Vec::new();
         for n in &names {
             let Some(m) = items.iter().find(|m| &&m.name == n) else { continue };
             match level(m.tier, m.agent_allowed, m.public) {
-                "me-touch" | "me" => human.push(m.name.clone()),
+                "me-touch" => human.push(m.name.clone()),
+                "me" => { human.push(m.name.clone()); retired.push(m.name.clone()); }
                 "agents-touch" => {
                     let held: Vec<&LeaseView> = leases.iter().filter(|l| l.info.name == m.name).collect();
                     if held.is_empty() { needs.push(m.name.clone()); }
@@ -344,9 +354,15 @@ pub fn explain_for(caller: &Caller, cfg: &Config, items: &[SecretMeta], leases: 
         }
         let human = take(human, &mut seen);
         if !human.is_empty() {
-            found.push(Refusal::new(Code::HumanOnly, human.clone(),
+            let mut r = Refusal::new(Code::HumanOnly, human.clone(),
                 format!("{} {} Only me · Touch ID: agents are refused", quote_list(&human), if human.len() == 1 { "is" } else { "are" }),
-                "don't retry; ask the user to run the command themselves, or to change its access in the Karambit app if agents should use it"));
+                "don't retry; ask the user to run the command themselves, or to change its access in the Karambit app if agents should use it");
+            // A request can only be filed for current levels, not for the retired "Only me".
+            if let Some(req) = request_shell(&human, caller, cwd, program, script).filter(|_| human.iter().all(|n| !retired.contains(n))) {
+                r.next = format!("don't retry as is; ask for temporary access with `{req}` (the user approves with Touch ID), or ask the user to run the command themselves");
+                r.retry = Retry::AfterUser;
+            }
+            found.push(r);
         }
         let needs = take(needs, &mut seen);
         if !needs.is_empty() {
@@ -357,7 +373,10 @@ pub fn explain_for(caller: &Caller, cfg: &Config, items: &[SecretMeta], leases: 
             };
             let mut r = Refusal::new(Code::NeedsLease, needs.clone(),
                 format!("{} {} Agents · Touch ID and you have no temporary access", quote_list(&needs), if needs.len() == 1 { "is" } else { "are" }),
-                format!("ask the user to grant it ({how}), then retry"));
+                match request_shell(&needs, caller, cwd, program, script) {
+                    Some(req) => format!("ask for it with `{req}` (the user approves with Touch ID), or ask the user to grant it ({how}); then retry"),
+                    None => format!("ask the user to grant it ({how}), then retry"),
+                });
             r.ask_user = grant;
             found.push(r);
         }
@@ -365,7 +384,10 @@ pub fn explain_for(caller: &Caller, cfg: &Config, items: &[SecretMeta], leases: 
         if !mismatch.is_empty() {
             let mut r = Refusal::new(Code::LeaseMismatch, mismatch.clone(),
                 format!("temporary access to {} doesn't cover this run (other agent, folder or program, or uses ran out)", quote_list(&mismatch)),
-                "run `karambit lease ls` to see its limits; ask the user for a new grant if needed");
+                match request_shell(&mismatch, caller, cwd, program, script) {
+                    Some(req) => format!("run `karambit lease ls` to see its limits; for access that fits this run use `{req}`, or ask the user for a new grant"),
+                    None => "run `karambit lease ls` to see its limits; ask the user for a new grant if needed".into(),
+                });
             r.ask_user = grant_argv(&mismatch, caller, cwd, program, script);
             found.push(r);
         }
@@ -405,8 +427,27 @@ fn grant_argv(names: &[String], caller: &Caller, cwd: &str, program: Option<&str
     argv.extend(names.iter().cloned());
     argv.extend(["--to".into(), to, "--hours".into(), "1".into()]);
     if !cwd.is_empty() { argv.extend(["--cwd".into(), cwd.into()]); }
-    // Shells and wrappers can't be lease programs (they would run anything). Neither can a
-    // bare interpreter (`node -e`): it is only suggested together with the script it runs.
+    program_limits(&mut argv, program, script);
+    Some(argv)
+}
+
+/// The narrowest request the agent could file for this run: these names, this folder, this
+/// program, one hour. None when the caller cannot file one (no kernel session, or over SSH).
+fn request_shell(names: &[String], caller: &Caller, cwd: &str, program: Option<&str>, script: Option<&str>) -> Option<String> {
+    if caller.session.is_none() || caller.remote { return None; }
+    let mut argv: Vec<String> = ["karambit", "request"].iter().map(|s| s.to_string()).collect();
+    argv.extend(names.iter().cloned());
+    argv.extend(["--hours".into(), "1".into()]);
+    if !cwd.is_empty() { argv.extend(["--cwd".into(), cwd.into()]); }
+    program_limits(&mut argv, program, script);
+    argv.push("--wait".into());
+    Some(shell_quote(&argv))
+}
+
+/// `--cmd` / `--script` for a grant or a request. Shells and wrappers can't be program limits
+/// (they would run anything). Neither can a bare interpreter (`node -e`): it is only
+/// suggested together with the script it runs.
+fn program_limits(argv: &mut Vec<String>, program: Option<&str>, script: Option<&str>) {
     if let Some(p) = program && !std::path::Path::new(p).file_name().and_then(|f| f.to_str()).is_some_and(|f| karambit_core::daemon::SHELLS.contains(&f)) {
         if !karambit_core::lease::is_interpreter_name(p) {
             argv.extend(["--cmd".into(), p.into()]);
@@ -414,7 +455,6 @@ fn grant_argv(names: &[String], caller: &Caller, cwd: &str, program: Option<&str
             argv.extend(["--cmd".into(), p.into(), "--script".into(), s.into()]);
         }
     }
-    Some(argv)
 }
 
 fn generic(refs: &[String]) -> Refusal {
@@ -499,6 +539,37 @@ mod tests {
         assert!(r.next.contains("temporary access won't help"), "{}", r.next);
         // Human-only wins over needs-lease when both are present.
         assert_eq!(why(&pi, &[], &["a/touch", "a/me"]), Code::HumanOnly);
+    }
+
+    #[test]
+    fn request_hint_for_agents_with_a_session() {
+        let with_session = Caller { session: Some("pid:100@200".into()), ..agent("pi") };
+        let ask = |caller: &Caller, name: &str| explain(caller, &Config::default(), &vault(), &[], &[name.into()], "/work/repo", true, &Sso::default());
+        let r = ask(&with_session, "a/touch");
+        assert_eq!(r.code, Code::NeedsLease);
+        assert!(r.next.contains("karambit request a/touch --hours 1 --cwd /work/repo --wait"), "{}", r.next);
+        assert_eq!(r.ask_user.as_ref().map(|a| a[..3].join(" ")), Some("karambit lease grant".into()));
+        let r = ask(&with_session, "a/me");
+        assert_eq!((r.code, r.retry), (Code::HumanOnly, Retry::AfterUser));
+        assert!(r.next.contains("karambit request a/me") && r.next.contains("--wait"), "{}", r.next);
+        // A lease that does not fit: the hint names the fitting request.
+        let held = [lease("a/touch", karambit_core::lease::Grantee::Kind("claude".into()), None, None, 0)];
+        let r = explain(&with_session, &Config::default(), &vault(), &held, &["a/touch".into()], "/work/repo", true, &Sso::default());
+        assert_eq!(r.code, Code::LeaseMismatch);
+        assert!(r.next.contains("`karambit lease ls`") && r.next.contains("karambit request a/touch"), "{}", r.next);
+        // The retired "Only me" level and callers that cannot file a request keep the old texts.
+        let mut retired = vault();
+        retired.push(meta("a/old", Tier::Open, false, false));
+        let r = explain(&with_session, &Config::default(), &retired, &[], &["a/old".into()], "/work/repo", true, &Sso::default());
+        assert_eq!((r.code, r.retry), (Code::HumanOnly, Retry::No));
+        assert!(!r.next.contains("karambit request"), "{}", r.next);
+        let remote = Caller { remote: true, ..with_session.clone() };
+        for caller in [agent("pi"), remote] {
+            let (touch, me) = (ask(&caller, "a/touch"), ask(&caller, "a/me"));
+            assert_eq!(touch.next, format!("ask the user to grant it (Karambit app → secret → Temporary access, or in a plain terminal: `{}`), then retry",
+                shell_quote(touch.ask_user.as_ref().unwrap())), "{}", touch.next);
+            assert_eq!((me.retry, me.next.contains("karambit request")), (Retry::No, false));
+        }
     }
 
     #[test]
