@@ -48,13 +48,16 @@ function inspector(yolos, extra = {}) {
     el: (tag, attrs = {}, ...children) => ({ tag, ...attrs, children }),
     fullTime: (ts) => `time:${ts}`, endsAt: (ts) => `ends time:${ts}`,
     granteeName: (to) => to.value || "Any agent",
-    durShort: () => "1h", scopeLabel: () => "", leasesOf: (s) => s.leases || [],
+    durShort: () => "1h", tildePath: (p) => p, leasesOf: (s) => s.leases || [],
     call: async (command, args) => { requests.push({ command, args }); },
     loadSecrets: async () => { refreshes++; },
     endYolo: async (path, ctl, to) => { requests.push({ command: "yolo_end", args: { path, to } }); refreshes++; },
     ...extra,
   });
   vm.runInContext(source.slice(source.indexOf("const folderYolos ="), source.indexOf("function renderYoloBanner()")), context);
+  // The real row text formatter, with the fixture's `endsAt` and `tildePath`.
+  vm.runInContext(source.slice(source.indexOf("const scopeFolders ="), source.indexOf("function scopeLabel(")), context);
+  vm.runInContext(source.slice(source.indexOf("function leaseScopeLine("), source.indexOf('// "ends ')), context);
   vm.runInContext(source.slice(source.indexOf("function inspectorTemporaryAccess("), source.indexOf("function renderInspector()")), context);
   return { run: (expr) => vm.runInContext(expr, context), requests, refreshes: () => refreshes };
 }
@@ -171,7 +174,7 @@ function endAllFixture(yolos, extra = {}) {
     const renderRows = renderLeaseRows;
     renderLeaseRows = (items, isFolder) => {
       secrets = items;
-      detail = { kind: isFolder ? "folder" : "secret", name: isFolder ? "stripe" : items[0]?.name };
+      detail = isFolder ? { kind: "set", scope: "folder", name: "stripe", picked: new Set(items.map((s) => s.name)) } : { kind: "secret", name: items[0]?.name };
       renderRows(items, isFolder);
     };
   `);
@@ -269,13 +272,15 @@ function detailRefreshFixture(kind, activity) {
     if (!nodes.has(id)) nodes.set(id, {
       value: "", hidden: false,
       replaceChildren() { throw new Error(`Refresh rebuilt ${id}`); },
+      querySelectorAll: () => [], setAttribute() {}, removeAttribute() {}, focus() {},
     });
     return nodes.get(id);
   };
   const context = vm.createContext({
     $: node, document: { querySelector: node },
-    detail: { kind, name: kind === "folder" ? "stripe" : "stripe/key" },
+    detail: kind === "set" ? { kind: "set", scope: "folder", name: "stripe", picked: new Set(["stripe/key"]), all: false } : { kind, name: "stripe/key" },
     detailTargets: () => [{ name: "stripe/key", tier: "bio", agent_allowed: true }],
+    detailScopeItems: () => [{ name: "stripe/key", tier: "bio", agent_allowed: true }],
     accessOf: () => "agents-touch", accessLevel: () => ({ label: "Agents · Touch ID" }),
     accessDetail: () => "Stored access", yoloOverride: () => "YOLO override updated",
     isAws: () => false, relTime: () => "now", renderLeaseRows: () => {},
@@ -287,10 +292,19 @@ function detailRefreshFixture(kind, activity) {
   });
   vm.runInContext(source.slice(source.indexOf("function chosenGrantee()"), source.indexOf('// "pi", "pi and claude"')), context);
   vm.runInContext(source.slice(source.indexOf("function syncLeaseControls()"), source.indexOf("function renderActivity(")), context);
+  // The real folder rules and grant dialog helpers (grantBusy lives there); only the DOM-only busy state is a stub.
+  for (const part of [
+    source.slice(source.indexOf("function friendlyError("), source.indexOf("// IPC with the triggering control disabled")),
+    source.slice(source.indexOf("const scopeFolders ="), source.indexOf("// Details dialog target")),
+    source.slice(source.indexOf("// ---------- grant sets: rules"), source.indexOf("// ---------- AWS profiles ----------")),
+  ]) vm.runInContext(part, context);
+  vm.runInContext("setGrantBusy = (on) => { grantBusy = on; }", context);
+  // The set path: the picker draw and the review DOM are stubs here; the picker has one selectable picked row.
+  vm.runInContext('renderGrantPicker = () => false; syncGrantReview = () => {}; grantRowsNow = [{ name: "stripe/key", group: "stripe", state: "new" }]', context);
   for (const [id, value] of Object.entries({ "lease-to": "session:chosen", "lease-hours": "3", "lease-cwd": "/project", "lease-cmds": "/usr/bin/true", "lease-uses": "3" })) node(id).value = value;
   return { nodes, run: (expr) => vm.runInContext(expr, context) };
 }
-for (const kind of ["secret", "folder"]) {
+for (const kind of ["secret"]) {
   for (const failure of [false, true]) {
     test(`renderDetail ${kind} refresh preserves draft after activity ${failure ? "failure" : "session churn"}`, async () => {
       const fixture = detailRefreshFixture(kind, async () => {
@@ -303,7 +317,7 @@ for (const kind of ["secret", "folder"]) {
       assert.equal(fixture.nodes.get("lease-to").value, "session:chosen");
       assert.equal(fixture.nodes.get("lease-grant").disabled, false);
       assert.doesNotMatch(fixture.nodes.get("lease-help").textContent, /Any agent/);
-      assert.equal(fixture.nodes.get("detail-access").textContent, kind === "secret" ? "YOLO override updated" : undefined);
+      assert.equal(fixture.nodes.get("detail-access").textContent, "YOLO override updated");
       // Submission still sends the exact draft, never Any agent, after the refresh.
       fixture.nodes.get("lease-uses").reportValidity = () => true;
       fixture.run(`
@@ -327,6 +341,36 @@ for (const kind of ["secret", "folder"]) {
       assert.equal(fixture.run("submitted"), null);
     });
   }
+}
+
+// A set (the "folder" kind is gone): the same draft rules, but no activity read and a Review step before any grant.
+for (const failure of [false, true]) {
+  test(`renderDetail set refresh preserves draft and reads no activity (${failure ? "failing" : "working"} activity)`, async () => {
+    const reads = [];
+    const fixture = detailRefreshFixture("set", async (...args) => { reads.push(args); if (failure) throw new Error("offline"); return [{ session: "new", kind: "pi", ts: 1 }]; });
+    const before = [...fixture.nodes].map(([id, node]) => [id, node.value]);
+    await fixture.run("renderDetail()");
+    assert.deepEqual(before.map(([id]) => [id, fixture.nodes.get(id).value]), before);
+    assert.equal(fixture.nodes.get("lease-to").value, "session:chosen");
+    assert.equal(reads.length, 0);
+    assert.equal(fixture.nodes.get("lease-grant").disabled, false);
+    assert.equal(fixture.nodes.get("lease-grant").textContent, "Review");
+    assert.equal(fixture.nodes.get("detail-activity").hidden, true);
+    assert.equal(fixture.nodes.get("detail-access").hidden, true);
+    assert.deepEqual(Array.from(fixture.run("detail.picked")), ["stripe/key"]);
+    // Give access sends nothing while no plan was reviewed.
+    fixture.nodes.get("lease-uses").reportValidity = () => true;
+    fixture.run(`toast = () => {}; plural = () => "items"; durShort = () => "1h"; loadSecrets = async () => {}; submitted = null;
+      ${source.slice(source.indexOf("async function grantLease()"), source.indexOf('// "Agents · no prompt"'))}`);
+    fixture.run("call = async (command, args) => { submitted = { command, args }; return []; }");
+    await fixture.run("grantLease()");
+    assert.equal(fixture.run("submitted"), null);
+    assert.equal(reads.length, 0);
+    assert.deepEqual(Array.from(fixture.run("detail.picked")), ["stripe/key"]);
+    fixture.nodes.get("lease-to").value = "";
+    fixture.run("syncLeaseControls()");
+    assert.equal(fixture.nodes.get("lease-grant").disabled, true);
+  });
 }
 
 test("rendered Activity strings use temporary access, never lease", () => {
