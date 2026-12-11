@@ -50,30 +50,104 @@ pub fn sock_path(p: &Paths) -> PathBuf {
 // ---------------------------------------------------------------- lease scope
 
 /// Restrictions on a lease beyond who it's for. All optional; all must pass.
+/// One folder is `cwd`, several are `cwds`; a held (canonical) scope never has both. The derived `Serialize`
+/// is the VIEW shape (what the daemon returns); a request field of this type must use `scope_request`.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(try_from = "ScopeWire")]
 pub struct Scope {
     /// Caller's working directory (kernel-reported) must be under this path.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    /// Several folders: the caller's working directory must be under one of them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cwds: Vec<String>,
     /// Grant inputs are names/absolute paths; held grants contain canonical path + SHA-256.
     /// When set, shells (`sh -c`) are refused: they'd make it meaningless.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub cmds: Vec<CommandBinding>,
     /// Number of uses before the lease ends by itself.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_uses: Option<u32>,
+}
+
+/// What a scope looks like on the wire: `cwd` is one folder as a string, or several as an array (the request
+/// shape), and `cwds` is the several-folders view shape.
+#[derive(Deserialize)]
+struct ScopeWire {
+    #[serde(default)] cwd: Option<FolderWire>,
+    #[serde(default)] cwds: Vec<String>,
+    #[serde(default)] cmds: Vec<CommandBinding>,
+    #[serde(default)] max_uses: Option<u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum FolderWire { One(String), Many(Vec<String>) }
+
+impl TryFrom<ScopeWire> for Scope {
+    type Error = &'static str;
+    fn try_from(w: ScopeWire) -> std::result::Result<Self, Self::Error> {
+        const BOTH: &str = "give the folders as `cwd` or as `cwds`, not both";
+        let (cwd, cwds) = match w.cwd {
+            Some(FolderWire::One(_)) if !w.cwds.is_empty() => return Err(BOTH),
+            Some(FolderWire::One(c)) => (Some(c), vec![]),
+            Some(FolderWire::Many(v)) if v.is_empty() => return Err("empty folder list"),
+            Some(FolderWire::Many(_)) if !w.cwds.is_empty() => return Err(BOTH),
+            Some(FolderWire::Many(v)) => (None, v),
+            None => (None, w.cwds),
+        };
+        Ok(Scope { cwd, cwds, cmds: w.cmds, max_uses: w.max_uses })
+    }
+}
+
+/// Request shape of a scope. Several folders go in the `cwd` key as an array: a daemon that knows
+/// only one folder fails to parse the request and gives nothing, instead of dropping the limit.
+/// One folder is the plain `cwd` string, byte for byte as before.
+fn scope_request<S: serde::Serializer>(scope: &Scope, s: S) -> std::result::Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    #[serde(untagged)]
+    enum Folders<'a> { One(&'a str), Many(Vec<&'a str>) }
+    #[derive(Serialize)]
+    struct Wire<'a> {
+        #[serde(skip_serializing_if = "Option::is_none")] cwd: Option<Folders<'a>>,
+        #[serde(skip_serializing_if = "no_cmds")] cmds: &'a [CommandBinding],
+        #[serde(skip_serializing_if = "Option::is_none")] max_uses: Option<u32>,
+    }
+    fn no_cmds(c: &&[CommandBinding]) -> bool { c.is_empty() }
+    let folders: Vec<&str> = scope.folders().collect();
+    let cwd = match folders.len() { 0 => None, 1 => Some(Folders::One(folders[0])), _ => Some(Folders::Many(folders)) };
+    Wire { cwd, cmds: &scope.cmds, max_uses: scope.max_uses }.serialize(s)
 }
 
 pub const SHELLS: &[&str] = &["sh", "bash", "zsh", "fish", "dash", "ksh", "tcsh", "csh", "env", "xargs", "nohup", "sudo", "exec"];
 
 impl Scope {
     pub fn is_empty(&self) -> bool {
-        self.cwd.is_none() && self.cmds.is_empty() && self.max_uses.is_none()
+        self.cwd.is_none() && self.cwds.is_empty() && self.cmds.is_empty() && self.max_uses.is_none()
+    }
+    /// Every folder of the scope: `cwd`, then `cwds`. Empty = no folder limit.
+    pub fn folders(&self) -> impl Iterator<Item = &str> {
+        self.cwd.iter().chain(&self.cwds).map(String::as_str)
+    }
+    /// Set the folders in held shape: none, one as `cwd`, or several as `cwds`.
+    pub fn set_folders(&mut self, mut folders: Vec<String>) {
+        match folders.len() {
+            0 => (self.cwd, self.cwds) = (None, vec![]),
+            1 => (self.cwd, self.cwds) = (folders.pop(), vec![]),
+            _ => (self.cwd, self.cwds) = (None, folders),
+        }
+    }
+    /// True when there is no folder limit, or `dir` is under one of the folders.
+    pub fn allows_dir(&self, dir: &str) -> bool {
+        self.folders().next().is_none() || self.folders().any(|root| under(dir, root))
     }
     pub fn label(&self) -> String {
         let mut v = Vec::new();
-        if let Some(c) = &self.cwd {
-            v.push(format!("in {c}"));
+        let folders: Vec<&str> = self.folders().collect();
+        match folders.len() {
+            0 => {}
+            1 => v.push(format!("in {}", folders[0])),
+            n => v.push(format!("in {n} folders: {}", folders.join(", "))),
         }
         if !self.cmds.is_empty() {
             v.push(format!("only {}", self.cmds.iter().map(CommandBinding::label).collect::<Vec<_>>().join("/")));
@@ -83,6 +157,25 @@ impl Scope {
         }
         v.join(", ")
     }
+}
+
+/// Most folders one temporary access can be limited to.
+pub const MAX_SCOPE_FOLDERS: usize = 8;
+
+/// The folder list of a scope as it is held: each folder canonical and a directory, sorted, without
+/// duplicates and without a folder that is inside another listed folder. The CLI, the app and the daemon
+/// all use it, so the list a client sends is the list the daemon holds.
+pub fn scope_folders(folders: &[String]) -> Result<Vec<String>> {
+    let mut v: Vec<String> = folders.iter().map(|f| canon_dir(f)).collect();
+    if v.iter().any(|c| !Path::new(c).is_dir()) { bail!("invalid scope directory"); }
+    v.sort();
+    v.dedup();
+    let all = v.clone();
+    v.retain(|c| !all.iter().any(|o| o != c && under(c, o)));
+    if v.len() > MAX_SCOPE_FOLDERS { bail!("too many folders in one grant (at most {MAX_SCOPE_FOLDERS})"); }
+    // The prompt separates folders with commas.
+    if v.len() > 1 && v.iter().any(|c| c.contains(',')) { bail!("a folder with a comma in its path cannot be in a list of folders; give it alone"); }
+    Ok(v)
 }
 
 /// Expand "~/x" and resolve symlinks so cwd prefixes compare reliably.
@@ -145,6 +238,7 @@ impl std::fmt::Debug for SourceCredential {
     }
 }
 
+// Every request field of type `Scope` must use `serialize_with = "scope_request"`.
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Req {
@@ -187,13 +281,13 @@ pub enum Req {
     /// Legacy wire compatibility only: client-supplied DEKs are always refused.
     Grant { leases: Vec<GrantItem> },
     HumanUnlock { names: Vec<String> },
-    GrantLease { names: Vec<String>, grantee: Grantee, hours: f64, scope: Scope },
+    GrantLease { names: Vec<String>, grantee: Grantee, hours: f64, #[serde(serialize_with = "scope_request")] scope: Scope },
     YoloStart { path: String, #[serde(rename = "to")] grantee: Grantee, hours: f64 },
     YoloEnd { path: String, #[serde(default, rename = "to")] grantee: Option<Grantee> },
     YoloList,
     /// Agent only: ask the human for temporary access to exact secret names. The grantee is the
     /// caller's own kernel session; a request cannot name another grantee and carries no free text.
-    AccessRequest { names: Vec<String>, hours: f64, #[serde(default)] scope: Scope },
+    AccessRequest { names: Vec<String>, hours: f64, #[serde(default, serialize_with = "scope_request")] scope: Scope },
     /// The requesting session only: pending, approved, denied, failed or expired.
     AccessRequestStatus { id: String },
     /// The requesting session only: withdraw a pending request.
@@ -207,7 +301,7 @@ pub enum Req {
         portal: String,
         /// Only the profiles in these AWS account ids. Empty: the whole portal.
         #[serde(default)] accounts: Vec<String>,
-        grantee: Grantee, hours: f64, #[serde(default)] scope: Scope,
+        grantee: Grantee, hours: f64, #[serde(default, serialize_with = "scope_request")] scope: Scope,
     },
     /// Human only: temporary access to every non-public profile of one signed-in SSO portal, one Touch ID.
     /// The daemon resolves the profile list from the portal name; the request cannot carry names.
@@ -216,8 +310,14 @@ pub enum Req {
         portal: String,
         /// Only the profiles in these AWS account ids. Empty: the whole portal.
         #[serde(default)] accounts: Vec<String>,
-        grantee: Grantee, hours: f64, #[serde(default)] scope: Scope, expect: String,
+        grantee: Grantee, hours: f64, #[serde(default, serialize_with = "scope_request")] scope: Scope, expect: String,
     },
+    /// Human only: what a folder grant covers now, as the daemon lists it. No prompt, no change.
+    FolderGrantPreview { prefix: String, grantee: Grantee, hours: f64, #[serde(default, serialize_with = "scope_request")] scope: Scope },
+    /// Human only: temporary access to every non-public secret under one folder, one Touch ID.
+    /// The daemon lists the secrets itself; the request cannot carry names. A snapshot: a secret added later is not covered.
+    /// `expect` is the `digest` of the preview the human read: another list, level or limit refuses before the prompt.
+    FolderGrant { prefix: String, grantee: Grantee, hours: f64, #[serde(default, serialize_with = "scope_request")] scope: Scope, expect: String },
     /// End all temporary authority matching key names or folder paths.
     EndTemporaryAccess { patterns: Vec<String> },
     /// Mutation callbacks only. Never accept a DEK or coverage change from the socket.
@@ -910,11 +1010,27 @@ fn yolo_path(path: &str) -> Result<String> {
     let path = path.trim_end_matches('/');
     store::validate_name(path)?;
     store::require_generic_name(path)?;
-    if path == "aws" || path.starts_with("aws/") || path == "sources" || path.starts_with("sources/") {
+    if reserved_folder(path) {
         bail!("YOLO is not available for AWS or sources");
     }
     if crate::platform::helper::prompt_param(path) != path { bail!("folder too long for one prompt"); }
     Ok(path.into())
+}
+
+/// `aws/` and `sources/` hold managed material: no YOLO and no folder grant.
+fn reserved_folder(path: &str) -> bool {
+    path == "aws" || path.starts_with("aws/") || path == "sources" || path.starts_with("sources/")
+}
+
+/// The folder of a folder grant: a valid generic name without the trailing `/`. `aws/` and `sources/` are refused, as for YOLO.
+fn grant_folder(prefix: &str) -> Result<String> {
+    let folder = prefix.trim_end_matches('/');
+    store::validate_name(folder)?;
+    store::require_generic_name(folder)?;
+    if reserved_folder(folder) {
+        bail!("a folder grant is not available for AWS or sources; for AWS profiles use `karambit lease grant --portal`");
+    }
+    Ok(folder.into())
 }
 
 fn same_file(a: &store::SecretFile, b: &store::SecretFile) -> bool {
@@ -1752,8 +1868,9 @@ fn handle_as_scoped(p: &Paths, st: &Ctx, peer: agent::Peer, req: Req, http_port:
         Req::HelperPin { .. } => Some("daemon-helper-pin"),
         Req::PubKeys => Some("daemon-pubkeys"),
         Req::StatusSelftest => Some("daemon-status-selftest"),
-        Req::Grant { .. } | Req::GrantLease { .. } | Req::PortalGrant { .. } => Some("daemon-grant"),
+        Req::Grant { .. } | Req::GrantLease { .. } | Req::PortalGrant { .. } | Req::FolderGrant { .. } => Some("daemon-grant"),
         Req::PortalGrantPreview { .. } => Some("daemon-portal-grant-preview"),
+        Req::FolderGrantPreview { .. } => Some("daemon-folder-grant-preview"),
         Req::YoloStart { .. } => Some("daemon-yolo-start"),
         Req::AccessRequest { .. } => Some("daemon-access-request"),
         Req::AccessRequestDecide { .. } => Some("daemon-access-request-decide"),
@@ -1785,6 +1902,7 @@ fn handle_as_scoped(p: &Paths, st: &Ctx, peer: agent::Peer, req: Req, http_port:
         | Req::Add { name, .. } | Req::Copy { name } => vec![name.clone()],
         Req::Rename { from, to } => vec![from.clone(), to.clone()],
         Req::YoloStart { path, .. } | Req::YoloEnd { path, .. } => vec![path.clone()],
+        Req::FolderGrantPreview { prefix, .. } | Req::FolderGrant { prefix, .. } => vec![prefix.clone()],
         Req::ChangePolicy { patterns, .. } | Req::Delete { patterns } | Req::EndTemporaryAccess { patterns } => patterns.clone(),
         Req::Grant { leases } => leases.iter().map(|l| l.name.clone()).collect(),
         Req::Unlock { names, .. } | Req::Use { names, .. } | Req::HumanUnlock { names } | Req::GrantLease { names, .. } | Req::AccessRequest { names, .. } => names.clone(),
@@ -2725,8 +2843,8 @@ fn launch_lease<'a>(
     g.leases.pick(&file.name, peer, |h| {
         snapshot_scope(scopes, h) == Some(&h.scope)
             && !h.scope.max_uses.is_some_and(|m| h.uses >= m)
-            && !h.scope.cwd.as_ref().is_some_and(|root| !cwd.is_some_and(|c| under(c, root))
-                || !binding.cwd().to_str().is_some_and(|c| under(c, root)))
+            && (h.scope.folders().next().is_none()
+                || h.scope.folders().any(|root| cwd.is_some_and(|c| under(c, root)) && binding.cwd().to_str().is_some_and(|c| under(c, root))))
             && binding.check_scope(&h.scope.cmds).is_ok()
     }).map(|h| (h, None)).or_else(|| yolo_pick(g, file, peer).map(|(path, h)| (h, Some(path))))
 }
@@ -3476,6 +3594,33 @@ pub struct PortalGrantView {
     pub digest: String,
 }
 
+/// What a folder grant covers. The daemon fills every field.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct FolderGrantView {
+    /// The folder as the daemon holds it: no trailing `/`.
+    pub prefix: String,
+    /// Covered secrets, sorted by name. Public ones are in `skipped_public`.
+    pub secrets: Vec<AccessRequestSecret>,
+    pub skipped_public: Vec<String>,
+    pub grantee: Grantee,
+    /// The text the Touch ID prompt shows for the grantee.
+    pub grantee_label: String,
+    pub hours: f64,
+    /// Canonical: the limits as they will be held.
+    pub scope: Scope,
+    /// `scope.label()`
+    pub scope_label: String,
+    /// When the access ends if it is given now.
+    pub expires: u64,
+    /// The names text the Touch ID prompt will show.
+    pub prompt: String,
+    /// True when `prompt` lists the secret names; false when it is the daemon's summary (the list did not fit).
+    #[serde(default)]
+    pub names_in_prompt: bool,
+    /// Binds a grant to this exact list, these levels and these limits.
+    pub digest: String,
+}
+
 /// Pure, under the lock, no I/O: expire and forget. Returns (id, names) of each request that
 /// expired now, so the caller can log it after the lock is dropped.
 fn sweep_requests(g: &mut State, t: u64) -> Vec<(String, Vec<String>)> {
@@ -3584,6 +3729,7 @@ fn access_request_file(p: &Paths, st: &Mutex<State>, peer: &agent::Peer, names: 
     for name in &names { store::validate_name(name)?; store::require_generic_name(name)?; }
     if !(hours > 0.0 && hours <= crate::lease::MAX_HOURS) { bail!("invalid lease hours"); }
     if scope.cmds.len() > ACCESS_REQUEST_MAX_CMDS { bail!("too many commands in one request (at most {ACCESS_REQUEST_MAX_CMDS})"); }
+    if scope.folders().count() > 1 { bail!("an access request takes one folder"); }
     let scope = canonical_scope(scope)?;
     if scope.cwd.as_deref().is_some_and(|c| display_text(c, usize::MAX) != c) { bail!("invalid scope directory"); }
     // The prompt shows a script pair's interpreter by file name only, but the CLI and the app print full paths.
@@ -3742,11 +3888,8 @@ struct GrantContext {
 
 /// A lease scope as it is held: canonical folder, pinned commands. Shells and bare interpreters are refused.
 fn canonical_scope(mut scope: Scope) -> Result<Scope> {
-    if let Some(cwd) = &scope.cwd {
-        let canon = canon_dir(cwd);
-        if !Path::new(&canon).is_dir() { bail!("invalid scope directory"); }
-        scope.cwd = Some(canon);
-    }
+    let folders: Vec<String> = scope.folders().map(String::from).collect();
+    if !folders.is_empty() { scope.set_folders(scope_folders(&folders)?); }
     if scope.max_uses == Some(0) { bail!("invalid lease scope"); }
     scope.cmds = scope.cmds.iter().map(CommandBinding::pin).collect::<Result<_>>()?;
     Ok(scope)
@@ -3760,6 +3903,19 @@ fn lease_grantee_root(grantee: &Grantee) -> Result<Option<(i32, u64)>> {
         Grantee::Kind(k) if k.is_empty() || !k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') => bail!("invalid agent kind"),
         _ => None,
     })
+}
+
+/// The limits text of a grant prompt. The grantee and the limits are approved on screen and the helper
+/// cuts each field at 120 characters: a text that would be cut or changed is refused, never shortened.
+fn prompt_scope_label(grantee_label: &str, scope: &Scope) -> Result<String> {
+    let scope_label = scope.label();
+    let shown = |f: &str| crate::platform::helper::prompt_param(f) == f;
+    if scope.cwds.len() > 1 && !shown(&scope_label) {
+        if scope.folders().any(|c| display_text(c, usize::MAX) != c) { bail!("invalid scope directory"); }
+        bail!("lease scope too long for one prompt: the limits are {} characters and the prompt shows at most 120; give fewer folders or commands, or one folder that holds them", scope_label.chars().count());
+    }
+    if !shown(grantee_label) || !shown(&scope_label) { bail!("lease scope too long for one prompt; grant fewer scripts or commands"); }
+    Ok(scope_label)
 }
 
 /// Grant per-key leases: one Touch ID for the batch, the unwrapped keys stay in daemon memory.
@@ -3791,10 +3947,8 @@ fn grant_leases(p: &Paths, st: &Mutex<State>, peer: &agent::Peer, names: Vec<Str
     }
     // Refuse before any prompt: names, grantee and scope are all approved on screen,
     // and the helper cuts each field at 120 characters.
-    let (grantee_label, scope_label) = (context.grantee_label.clone().unwrap_or_else(|| grantee.label()), scope.label());
-    if [&grantee_label, &scope_label].iter().any(|f| crate::platform::helper::prompt_param(f) != **f) {
-        bail!("lease scope too long for one prompt; grant fewer scripts or commands");
-    }
+    let grantee_label = context.grantee_label.clone().unwrap_or_else(|| grantee.label());
+    let scope_label = prompt_scope_label(&grantee_label, &scope)?;
     // Public secrets are skipped above; the prompt names exactly what is leased.
     let leased: Vec<String> = files.iter().map(|f| f.name.clone()).collect();
     let reason = Prompt::Grant { names: approval_names_or(&leased, context.summary.as_deref())?, grantee: grantee_label, hours: hours.to_string(), scope: scope_label };
@@ -3832,6 +3986,34 @@ fn portal_registrations(g: &State, portal: &str) -> Vec<(String, u64)> {
     portal_registered_names(g, portal).into_iter().map(|n| { let revision = g.registration_revision(&n); (n, revision) }).collect()
 }
 
+/// The checks of a daemon-resolved grant (portal or folder) that need only the request's limits, in this order:
+/// hours, grantee, limits. Returns the limits as they will be held. The prompt shows the grantee and the
+/// limits and the helper cuts each field at 120 characters, so a text that does not fit is refused here.
+fn resolved_grant_limits(grantee: &Grantee, hours: f64, scope: Scope) -> Result<Scope> {
+    if !(hours > 0.0 && hours <= crate::lease::MAX_HOURS) { bail!("invalid lease hours"); }
+    lease_grantee_root(grantee)?;
+    let scope = canonical_scope(scope)?;
+    // The prompt shows these two fields, and the helper cuts each at 120 characters.
+    prompt_scope_label(&grantee.label(), &scope)?;
+    Ok(scope)
+}
+
+/// One line per secret that already has the most grantees (a 9th is refused). One short State lock.
+fn no_room_problems<'a>(st: &Mutex<State>, names: impl IntoIterator<Item = &'a str>, grantee: &Grantee) -> Vec<String> {
+    let g = st.lock().unwrap();
+    names.into_iter().filter(|n| !g.leases.has_room(n, grantee))
+        .map(|n| format!("{n}: already has {} temporary accesses; end one first", crate::lease::MAX_PER_SECRET)).collect()
+}
+
+/// The grant of a daemon-resolved list (portal or folder) through `grant_leases`: the files and limits the human
+/// saw must still be the ones on disk, `summary` is shown when the names do not fit, `still` runs under the State lock after the prompt.
+#[allow(clippy::too_many_arguments)]
+fn grant_resolved(p: &Paths, st: &Mutex<State>, peer: &agent::Peer, names: Vec<String>, files: Vec<store::SecretFile>, grantee: &Grantee, hours: f64, scope: &Scope,
+    refusals: (&'static str, &'static str), summary: String, still: impl Fn(&State) -> Result<()> + 'static) -> Result<Vec<LeaseView>> {
+    let context = GrantContext { expect: Some((files, scope.clone())), expect_refusal: Some(refusals), summary: Some(summary), grantee_label: None, still: Some(Box::new(still)) };
+    grant_leases(p, st, peer, names, grantee.clone(), hours, scope.clone(), context)
+}
+
 /// What a portal grant covers, resolved by the daemon alone. Preview and grant both build it.
 struct PortalGrantPlan {
     portal: String,
@@ -3860,14 +4042,7 @@ fn portal_grant_plan(p: &Paths, st: &Mutex<State>, portal: &str, accounts: &[Str
     let mut accounts = accounts.to_vec();
     accounts.sort();
     accounts.dedup();
-    if !(hours > 0.0 && hours <= crate::lease::MAX_HOURS) { bail!("invalid lease hours"); }
-    lease_grantee_root(grantee)?;
-    let scope = canonical_scope(scope)?;
-    // The prompt shows these two fields, and the helper cuts each at 120 characters.
-    let (grantee_label, scope_label) = (grantee.label(), scope.label());
-    if [&grantee_label, &scope_label].iter().any(|f| crate::platform::helper::prompt_param(f) != **f) {
-        bail!("lease scope too long for one prompt; grant fewer scripts or commands");
-    }
+    let scope = resolved_grant_limits(grantee, hours, scope)?;
     let cfg = store::load_config(p)?;
     let pc = cfg.sso_portals.get(portal).ok_or_else(|| anyhow!("no SSO portal named {portal:?} (see `karambit aws sso portals`)"))?;
     let (portal, start_url, region, session_revision, registered, mut regs) = {
@@ -3899,12 +4074,7 @@ fn portal_grant_plan(p: &Paths, st: &Mutex<State>, portal: &str, accounts: &[Str
             Ok(f) => { files.push(f); covered.push(reg); }
         }
     }
-    {
-        let g = st.lock().unwrap();
-        for r in &covered {
-            if !g.leases.has_room(&r.name, grantee) { problems.push(format!("{}: already has {} temporary accesses; end one first", r.name, crate::lease::MAX_PER_SECRET)); }
-        }
-    }
+    problems.extend(no_room_problems(st, covered.iter().map(|r| r.name.as_str()), grantee));
     if !problems.is_empty() { bail!("nothing was given for portal {portal}: {}", problems.join("; ")); }
     if covered.is_empty() { bail!("nothing to lease: every profile of portal {portal}{} is public", if accounts.is_empty() { "" } else { " in the chosen accounts" }); }
     let names: Vec<String> = covered.iter().map(|r| r.name.clone()).collect();
@@ -3954,23 +4124,102 @@ fn portal_grant(p: &Paths, st: &Mutex<State>, peer: &agent::Peer, portal: &str, 
         if g.sso.get(&name).is_some_and(|s| !s.limit_passed()) && g.session_revision(&name) == session_revision && portal_registrations(g, &name) == registered { return Ok(()); }
         bail!("AWS SSO state changed during approval; nothing was given. Run it again")
     };
-    let context = GrantContext {
-        expect: Some((plan.files.clone(), plan.scope.clone())),
-        expect_refusal: Some((
-            "a folder or command limit changed since the list was shown; nothing was given. Run it again",
-            "a profile changed since the list was shown; nothing was given. Run it again",
-        )),
-        summary: Some(plan.summary.clone()),
-        grantee_label: None,
-        still: Some(Box::new(still)),
-    };
-    let leases = grant_leases(p, st, peer, names.clone(), grantee.clone(), hours, plan.scope.clone(), context)?;
+    let refusals = (
+        "a folder or command limit changed since the list was shown; nothing was given. Run it again",
+        "a profile changed since the list was shown; nothing was given. Run it again",
+    );
+    let leases = grant_resolved(p, st, peer, names.clone(), plan.files.clone(), grantee, hours, &plan.scope, refusals, plan.summary.clone(), still)?;
     // The leases are live: an audit failure is reported, never turned into a refusal.
     let detail = json!({"portal": plan.portal, "accounts": plan.accounts, "to": grantee.label(), "grantee": grantee, "hours": hours, "expires": leases.first().map(|l| l.info.expires), "scope": plan.scope, "skipped_public": plan.public});
     if let Err(e) = crate::audit::log(p, crate::audit::Event { action: "portal-grant", secrets: &names, caller: &peer.caller, detail, result: &Ok(()) }) {
         eprintln!("karambit: daemon audit event failed: {e:#}");
     }
     Ok(json!({"portal": plan.portal, "accounts": plan.accounts, "leases": leases, "skipped_public": plan.public}))
+}
+
+/// Every secret under `folder`, as the daemon lists the vault: a string prefix on the stored name, sorted by name.
+/// A sibling (`proj2/x`), a file named `projx` and another letter case (`Proj/x`) are not in folder `proj`; `proj/sub/key` is.
+fn folder_files(p: &Paths, folder: &str) -> Result<Vec<store::SecretFile>> {
+    let mut files: Vec<_> = store::list_secrets(p)?.into_iter().filter(|f| f.name.starts_with(&format!("{folder}/"))).collect();
+    files.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(files)
+}
+
+/// What a folder grant covers, listed by the daemon alone. Preview and grant both build it.
+struct FolderGrantPlan {
+    folder: String,
+    /// Covered (non-public) secrets, sorted by name.
+    files: Vec<store::SecretFile>,
+    /// Public secrets of the folder, sorted: not covered.
+    public: Vec<String>,
+    scope: Scope,
+    summary: String,
+    prompt: String,
+    digest: String,
+}
+
+/// Resolve a folder grant. Every refusal is before any prompt; nothing in State or on disk changes.
+/// The secret list comes only from the daemon's own listing of the vault, never from the request.
+fn folder_grant_plan(p: &Paths, st: &Mutex<State>, prefix: &str, grantee: &Grantee, hours: f64, scope: Scope) -> Result<FolderGrantPlan> {
+    let folder = grant_folder(prefix)?;
+    let scope = resolved_grant_limits(grantee, hours, scope)?;
+    let listed = folder_files(p, &folder)?;
+    if listed.is_empty() { bail!("no secrets in folder {folder}"); }
+    let (public, files): (Vec<_>, Vec<_>) = listed.into_iter().partition(|f| f.is_public());
+    let public: Vec<String> = public.into_iter().map(|f| f.name).collect();
+    if files.is_empty() { bail!("nothing to lease: every secret in folder {folder} is public"); }
+    let names: Vec<String> = files.iter().map(|f| f.name.clone()).collect();
+    let problems = no_room_problems(st, names.iter().map(String::as_str), grantee);
+    if !problems.is_empty() { bail!("nothing was given for folder {folder}: {}", problems.join("; ")); }
+    // Built from the daemon's own count and the folder name, which `grant_folder` validated ([A-Za-z0-9._-] segments): the request carries no other text.
+    let n = names.len();
+    let summary = format!("{n} secret{} in folder {folder}", if n == 1 { "" } else { "s" });
+    if crate::platform::helper::prompt_param(&summary) != summary { bail!("folder name too long for one prompt"); }
+    let prompt = approval_names_or(&names, Some(&summary))?;
+    let digest = crate::sso::sha256_hex(&serde_json::to_vec(&("folder-grant-v1", &folder, &files, &public, grantee, hours, &scope))?);
+    Ok(FolderGrantPlan { folder, files, public, scope, summary, prompt, digest })
+}
+
+/// Human only (the fence ran): what a folder grant covers now. No prompt, no change.
+fn folder_grant_preview(p: &Paths, st: &Mutex<State>, prefix: &str, grantee: &Grantee, hours: f64, scope: Scope) -> Result<Value> {
+    let plan = folder_grant_plan(p, st, prefix, grantee, hours, scope)?;
+    let secrets = plan.files.iter().map(|f| AccessRequestSecret { name: f.name.clone(), tier: f.tier, agent_allowed: f.agent_allowed }).collect();
+    let view = FolderGrantView {
+        prefix: plan.folder, secrets, skipped_public: plan.public,
+        grantee: grantee.clone(), grantee_label: grantee.label(), hours, scope_label: plan.scope.label(), scope: plan.scope,
+        expires: now() + (hours * 3600.0).round() as u64, names_in_prompt: plan.prompt != plan.summary, prompt: plan.prompt, digest: plan.digest,
+    };
+    Ok(serde_json::to_value(view)?)
+}
+
+/// Human only (the fence ran): temporary access to every non-public secret under one folder, one Touch ID
+/// through `grant_leases`. `expect` is the digest of the preview the human read.
+#[allow(clippy::too_many_arguments)]
+fn folder_grant(p: &Paths, st: &Mutex<State>, peer: &agent::Peer, prefix: &str, grantee: &Grantee, hours: f64, scope: Scope, expect: &str) -> Result<Value> {
+    let plan = folder_grant_plan(p, st, prefix, grantee, hours, scope)?;
+    if plan.digest != expect {
+        bail!("folder {} changed since the list was shown (secrets, access levels or limits); nothing was given. Run it again to see the current list", plan.folder);
+    }
+    let names: Vec<String> = plan.files.iter().map(|f| f.name.clone()).collect();
+    // Under the State lock after the prompt: the folder lists the same secrets, covered and public, as the human read.
+    let (paths, folder, covered, public) = (p.clone(), plan.folder.clone(), names.clone(), plan.public.clone());
+    let still = move |_: &State| -> Result<()> {
+        let (mut now_covered, mut now_public) = (vec![], vec![]);
+        for f in folder_files(&paths, &folder)? { if f.is_public() { now_public.push(f.name); } else { now_covered.push(f.name); } }
+        if now_covered == covered && now_public == public { return Ok(()); }
+        bail!("folder changed during approval; nothing was given. Run it again")
+    };
+    let refusals = (
+        "a folder or command limit changed since the list was shown; nothing was given. Run it again",
+        "a secret changed since the list was shown; nothing was given. Run it again",
+    );
+    let leases = grant_resolved(p, st, peer, names.clone(), plan.files.clone(), grantee, hours, &plan.scope, refusals, plan.summary.clone(), still)?;
+    // The leases are live: an audit failure is reported, never turned into a refusal.
+    let detail = json!({"prefix": plan.folder, "to": grantee.label(), "grantee": grantee, "hours": hours, "expires": leases.first().map(|l| l.info.expires), "scope": plan.scope, "skipped_public": plan.public});
+    if let Err(e) = crate::audit::log(p, crate::audit::Event { action: "folder-grant", secrets: &names, caller: &peer.caller, detail, result: &Ok(()) }) {
+        eprintln!("karambit: daemon audit event failed: {e:#}");
+    }
+    Ok(json!({"prefix": plan.folder, "leases": leases, "skipped_public": plan.public}))
 }
 
 fn handle_effect(p: &Paths, st: &Ctx, peer: agent::Peer, req: Req, http_port: u16) -> Result<Value> {
@@ -4338,6 +4587,8 @@ fn handle_effect(p: &Paths, st: &Ctx, peer: agent::Peer, req: Req, http_port: u1
         Req::AccessRequestDecide { id, approve } => access_request_decide(p, st, &peer, &id, approve),
         Req::PortalGrantPreview { portal, accounts, grantee, hours, scope } => portal_grant_preview(p, st, &portal, &accounts, &grantee, hours, scope),
         Req::PortalGrant { portal, accounts, grantee, hours, scope, expect } => portal_grant(p, st, &peer, &portal, &accounts, &grantee, hours, scope, &expect),
+        Req::FolderGrantPreview { prefix, grantee, hours, scope } => folder_grant_preview(p, st, &prefix, &grantee, hours, scope),
+        Req::FolderGrant { prefix, grantee, hours, scope, expect } => folder_grant(p, st, &peer, &prefix, &grantee, hours, scope, &expect),
         Req::Use { names, cmd } => {
             for name in &names {
                 crate::policy::enforce_args(p, &peer.caller, crate::policy::Action::Run, crate::policy::Subject::Secret(name.clone()), &json!({"names":names,"cmd":cmd,"pid":peer.pid}))?;
@@ -4387,8 +4638,12 @@ fn handle_effect(p: &Paths, st: &Ctx, peer: agent::Peer, req: Req, http_port: u1
                     if revision_changed || snapshot_scope(&scopes, h) != Some(&h.scope) { return Some("lease scope changed; retry".into()); }
                     // Only LaunchRedeem can spend command-scoped authority.
                     if !h.scope.cmds.is_empty() { return Some(SCOPED_LEGACY_REFUSAL.into()); }
-                    if let Some(root) = &h.scope.cwd && !cwd.as_deref().is_some_and(|c| under(c, root)) {
-                        return Some(format!("lease only valid under {root}"));
+                    let folders: Vec<&str> = h.scope.folders().collect();
+                    if !folders.is_empty() && !cwd.as_deref().is_some_and(|c| folders.iter().any(|root| under(c, root))) {
+                        return Some(match folders[..] {
+                            [root] => format!("lease only valid under {root}"),
+                            _ => format!("lease only valid under one of: {}", folders.join(", ")),
+                        });
                     }
                     None
                 };
@@ -7177,6 +7432,26 @@ mod access_request_tests {
     }
 
     #[test]
+    fn a_request_with_several_folders_is_refused() {
+        let (p, st) = grant_fixture("ar-folders", &names(&["proj/a"]));
+        forbid_prompts();
+        let (one, two) = (p.root.join("one"), p.root.join("two"));
+        for dir in [&one, &two] { std::fs::create_dir(dir).unwrap(); }
+        let mut scope = Scope::default();
+        scope.set_folders(vec![one.to_str().unwrap().into(), two.to_str().unwrap().into()]);
+        let error = format!("{:#}", send(&p, &st, session_peer("pi", me()), file(&["proj/a"], 1.0, scope)).unwrap_err());
+        assert!(error.contains("an access request takes one folder"), "{error}");
+        assert_eq!(open_count(&st), 0);
+        // One folder is still accepted, also when it arrives as a list of one.
+        let scope = Scope { cwds: vec![one.to_str().unwrap().into()], ..Scope::default() };
+        let filed = send(&p, &st, session_peer("pi", me()), file(&["proj/a"], 1.0, scope)).unwrap();
+        assert!(filed["scope_label"].as_str().unwrap().starts_with("in "));
+        assert_eq!(open_count(&st), 1);
+        clear_hooks();
+        std::fs::remove_dir_all(&p.root).unwrap();
+    }
+
+    #[test]
     fn filing_rate_is_limited() {
         let (p, st) = grant_fixture("ar-rate", &names(&["proj/a"]));
         forbid_prompts();
@@ -8903,6 +9178,8 @@ mod capability_fence_tests {
             (Verb::LeaseGrant, Req::AccessRequestDecide { id: "000000000000".into(), approve: true }),
             (Verb::LeaseGrant, Req::PortalGrantPreview { portal: "main".into(), accounts: vec![], grantee: Grantee::Any, hours: 1.0, scope: Scope::default() }),
             (Verb::LeaseGrant, Req::PortalGrant { portal: "main".into(), accounts: vec![], grantee: Grantee::Any, hours: 1.0, scope: Scope::default(), expect: "synthetic".into() }),
+            (Verb::LeaseGrant, Req::FolderGrantPreview { prefix: "test".into(), grantee: Grantee::Any, hours: 1.0, scope: Scope::default() }),
+            (Verb::LeaseGrant, Req::FolderGrant { prefix: "test".into(), grantee: Grantee::Any, hours: 1.0, scope: Scope::default(), expect: "synthetic".into() }),
             (Verb::HumanUnlock, Req::HumanUnlock { names: vec!["test/bio".into()] }),
             (Verb::KeysUpgrade, Req::UpgradeKeys),
             (Verb::HelperPin, Req::HelperPin { stage_daemon: None, stage_helper: None }),
@@ -12598,6 +12875,37 @@ int main(int argc,char **argv) {
     }
 
     #[test]
+    fn launch_prepare_passes_under_any_listed_folder() {
+        let here = canon_dir(&agent::proc_cwd(std::process::id() as i32).unwrap());
+        let launch_in = |f: &Fixture, dir: &str| match f.req() {
+            Req::LaunchPrepare { allow_hosts, jail, refs, env, target, argv, aws, ambient_bytes, no_redact, .. } => Req::LaunchPrepare { allow_hosts, jail, refs, env, target, argv, cwd: dir.into(), aws, ambient_bytes, no_redact },
+            _ => unreachable!(),
+        };
+        let held = |f: &Fixture, folders: &[&str]| {
+            let mut g = f.st.lock().unwrap();
+            let h = g.leases.get_mut("test/ref").unwrap();
+            h.scope.cwd = None;
+            h.scope.cwds = folders.iter().map(|c| c.to_string()).collect();
+        };
+        let (none1, none2) = ("/no-such-synthetic-scope", "/no-such-synthetic-scope-2");
+        // The caller and the launch folder are both under one listed folder (the second one).
+        let f = Fixture::new();
+        held(&f, &[none1, &here]);
+        f.send(launch_in(&f, &here)).unwrap();
+        // Two listed folders, the caller and the launch are under neither.
+        let f = Fixture::new();
+        held(&f, &[none1, none2]);
+        assert!(f.send(launch_in(&f, &here)).is_err());
+        assert!(!f.st.lock().unwrap().pending_launches.has_pending());
+        // One folder holds the caller and another holds the launch folder: no single listed folder holds both.
+        let f = Fixture::new();
+        let root = canon_dir(f.p.root.to_str().unwrap());
+        held(&f, &[&here, &root]);
+        assert!(f.send(launch_in(&f, &root)).is_err());
+        assert!(!f.st.lock().unwrap().pending_launches.has_pending());
+    }
+
+    #[test]
     fn launch_prepare_capacity_refusal_is_audited() {
         let f = Fixture::new();
         // Prepares are slow under a loaded parallel suite; keep the 30s TTL from
@@ -13085,3 +13393,11 @@ mod sso_import_tests;
 #[cfg(test)]
 #[path = "../tests/portal_grant/mod.rs"]
 mod portal_grant_tests;
+
+#[cfg(test)]
+#[path = "../tests/grant_folders/mod.rs"]
+mod grant_folders_tests;
+
+#[cfg(test)]
+#[path = "../tests/folder_grant/mod.rs"]
+mod folder_grant_tests;

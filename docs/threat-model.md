@@ -251,6 +251,23 @@ Other limits, same source, all open in release 0.1.0:
   account ids, so the names are visible only in the CLI or app list, which you must read; released role
   credentials cannot be recalled. Use a short time, `--to` one agent or session, `--cwd` and `--cmd`, and
   `--account`. End it with End in the app, `lease revoke` or `block --all`.
+- **A folder grant gives one grantee many secrets on one Touch ID.** `lease grant --folder NAME` gives the chosen
+  grantee, inside the chosen limits and time, the use of every non-public secret in the folder (nested folders
+  included), including **Only me + Touch ID** secrets. The daemon makes the list from the vault: the request
+  carries only the folder name, so the caller cannot put its own names under a summary. A digest binds the
+  grant to the list. If a secret, a level or a limit changes before the approval, including while the prompt
+  is open, nothing is given. The grant is a snapshot (a secret added later is not covered) and all or nothing
+  (`daemon.rs:folder_grant_plan`, `daemon.rs:folder_grant`). Granting is human-only (`fence::Verb::LeaseGrant`).
+  When the names do not fit the 120-character prompt field, Touch ID shows a summary such as
+  `14 secrets in folder deploy`, so the names are visible only in the CLI list, which you must read. This is
+  why a large folder works with `--folder` and not with a glob, where the CLI sends the names. Released values
+  cannot be recalled. YOLO is different: it is a live rule with no limits (above). Use a short time, `--to` one
+  agent or session, `--cwd` and `--cmd`.
+- **Several `--cwd` folders are any-of.** The folder limit passes when the agent's working folder is under any
+  listed folder (at most 8). Every folder is on the Touch ID prompt. A limits text that does not fit the
+  120-character field is refused, not shortened. A daemon older than the feature refuses a grant with several
+  folders and gives nothing. The limit compares paths: Karambit resolves each folder to its canonical path when
+  the access is given and does not track the directory after that.
 - **Lease and SSO state live in daemon RAM.** This is good for persistence (nothing on disk)
   but the daemon is a same-user process (`daemon.rs`, peer identity via `LOCAL_PEERTOKEN`).
 - **Ad-hoc signed, not notarized.** There is no code-signature check on callers. `install.sh`

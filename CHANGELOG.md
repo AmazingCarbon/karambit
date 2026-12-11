@@ -28,6 +28,16 @@ All notable changes to Karambit are listed here. The format follows
   before the prompt. When the names do not fit the prompt, the daemon builds a summary from counts and its own
   records, so read the list first. All or nothing: if one profile cannot get the lease, none does. The app
   has a **Temporary access** button on a signed-in portal. The helper does not change.
+- Several folders in one temporary access: repeat `--cwd` on `karambit lease grant` (at most 8). The limit passes
+  when the agent's working folder is under any of them. The Touch ID prompt lists every folder, and a limits
+  text that does not fit the prompt is refused, not shortened. `karambit request --cwd` still takes one folder.
+  A daemon older than this change refuses a grant with several folders and gives nothing: run
+  `karambit daemon stop`. A grant with one folder works with both versions.
+- Folder temporary access: `karambit lease grant --folder NAME` gives a grantee leases on every non-public secret
+  in a folder, including Only me secrets, with one Touch ID. The daemon makes the list, and a digest binds the
+  grant to it. When the names do not fit the prompt, it shows a summary such as `14 secrets in folder deploy`,
+  so read the CLI list first. It is a snapshot with limits, not YOLO: a secret added later is not covered.
+  All or nothing. `aws/` and `sources/` are refused.
 - `install.sh` signs the binaries with the hardened runtime (ad-hoc). A same-user debugger can't attach to the
   daemon, and `DYLD_*` injection is ignored.
 - `karambit mv OLD NEW` renames a secret, and `karambit mv OLD/ NEW/` moves a folder. Value, access
