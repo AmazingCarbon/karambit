@@ -748,49 +748,109 @@ impl Karambit {
         let names: Vec<String> = files.iter().map(|f| f.name.clone()).collect();
         let expires = store::now() + (hours * 3600.0).round() as u64;
         let mut scope = scope.clone();
-        if let Some(c) = &scope.cwd {
-            let canon = daemon::canon_dir(c);
-            if !std::path::Path::new(&canon).is_dir() {
-                bail!("--cwd {c}: no such directory");
-            }
-            scope.cwd = Some(canon);
-        }
+        Self::canonical_folders(&mut scope)?;
         self.audited("lease", &names, json!({"to": to.label(), "hours": hours, "expires": expires, "patterns": patterns, "scope": scope}), || {
-            let r = daemon::request(&self.paths, &daemon::Req::GrantLease { names: names.clone(), grantee: to.clone(), hours, scope: scope.clone() })?;
-            Ok(serde_json::from_value(r["leases"].clone())?)
+            let r = daemon::request(&self.paths, &daemon::Req::GrantLease { names: names.clone(), grantee: to.clone(), hours, scope: scope.clone() }).map_err(|e| Self::older_daemon_refusal(&scope, e))?;
+            let leases: Vec<daemon::LeaseView> = serde_json::from_value(r["leases"].clone())?;
+            self.check_returned_folders(&scope, to, &leases)?;
+            Ok(leases)
         })
     }
 
     /// What `lease grant --portal` covers now, as the daemon resolves it. Human-only. No prompt.
     pub fn portal_grant_preview(&self, portal: &str, accounts: &[String], to: &lease::Grantee, hours: f64, scope: &daemon::Scope) -> Result<daemon::PortalGrantView> {
-        let scope = self.portal_grant_checked(hours, scope)?;
-        let r = daemon::request(&self.paths, &daemon::Req::PortalGrantPreview { portal: portal.into(), accounts: accounts.to_vec(), grantee: to.clone(), hours, scope })?;
-        Ok(serde_json::from_value(r)?)
+        let scope = self.resolved_grant_checked(hours, scope)?;
+        let r = daemon::request(&self.paths, &daemon::Req::PortalGrantPreview { portal: portal.into(), accounts: accounts.to_vec(), grantee: to.clone(), hours, scope: scope.clone() }).map_err(|e| Self::older_daemon_refusal(&scope, e))?;
+        let view: daemon::PortalGrantView = serde_json::from_value(r)?;
+        if !view.scope.folders().eq(scope.folders()) {
+            bail!("the running karambit daemon did not keep the folder limit; nothing was given. Restart it with `karambit daemon stop` and try again");
+        }
+        Ok(view)
     }
 
     /// Temporary access to every non-public profile of a signed-in SSO portal: one Touch ID in the daemon.
     /// `expect` is the `digest` of the preview the human read. A snapshot: profiles imported later are not covered.
     pub fn grant_portal_lease(&self, portal: &str, accounts: &[String], to: &lease::Grantee, hours: f64, scope: &daemon::Scope, expect: &str) -> Result<Vec<daemon::LeaseView>> {
-        let scope = self.portal_grant_checked(hours, scope)?;
-        let r = daemon::request(&self.paths, &daemon::Req::PortalGrant { portal: portal.into(), accounts: accounts.to_vec(), grantee: to.clone(), hours, scope, expect: expect.into() })?;
-        Ok(serde_json::from_value(r["leases"].clone())?)
+        let scope = self.resolved_grant_checked(hours, scope)?;
+        let r = daemon::request(&self.paths, &daemon::Req::PortalGrant { portal: portal.into(), accounts: accounts.to_vec(), grantee: to.clone(), hours, scope: scope.clone(), expect: expect.into() }).map_err(|e| Self::older_daemon_refusal(&scope, e))?;
+        let leases: Vec<daemon::LeaseView> = serde_json::from_value(r["leases"].clone())?;
+        self.check_returned_folders(&scope, to, &leases)?;
+        Ok(leases)
     }
 
-    /// Checks shared by the portal grant and its preview; returns the scope with a canonical `--cwd`.
-    fn portal_grant_checked(&self, hours: f64, scope: &daemon::Scope) -> Result<daemon::Scope> {
+    /// What `lease grant --folder` covers now, as the daemon lists it. Human-only. No prompt.
+    pub fn folder_grant_preview(&self, prefix: &str, to: &lease::Grantee, hours: f64, scope: &daemon::Scope) -> Result<daemon::FolderGrantView> {
+        let scope = self.resolved_grant_checked(hours, scope)?;
+        let r = daemon::request(&self.paths, &daemon::Req::FolderGrantPreview { prefix: prefix.into(), grantee: to.clone(), hours, scope: scope.clone() }).map_err(Self::older_daemon_refusal_new_op)?;
+        let view: daemon::FolderGrantView = serde_json::from_value(r)?;
+        if !view.scope.folders().eq(scope.folders()) {
+            bail!("the running karambit daemon did not keep the folder limit; nothing was given. Restart it with `karambit daemon stop` and try again");
+        }
+        Ok(view)
+    }
+
+    /// Temporary access to every non-public secret under a folder: one Touch ID in the daemon.
+    /// `expect` is the `digest` of the preview the human read. A snapshot: secrets added later are not covered.
+    pub fn grant_folder_lease(&self, prefix: &str, to: &lease::Grantee, hours: f64, scope: &daemon::Scope, expect: &str) -> Result<Vec<daemon::LeaseView>> {
+        let scope = self.resolved_grant_checked(hours, scope)?;
+        let r = daemon::request(&self.paths, &daemon::Req::FolderGrant { prefix: prefix.into(), grantee: to.clone(), hours, scope: scope.clone(), expect: expect.into() }).map_err(Self::older_daemon_refusal_new_op)?;
+        let leases: Vec<daemon::LeaseView> = serde_json::from_value(r["leases"].clone())?;
+        self.check_returned_folders(&scope, to, &leases)?;
+        Ok(leases)
+    }
+
+    /// Every `--cwd` must exist; then the folder list is put in held form (see `daemon::scope_folders`).
+    fn canonical_folders(scope: &mut daemon::Scope) -> Result<()> {
+        let folders: Vec<String> = scope.folders().map(String::from).collect();
+        for c in &folders {
+            if !std::path::Path::new(&daemon::canon_dir(c)).is_dir() {
+                bail!("--cwd {c}: no such directory");
+            }
+        }
+        if !folders.is_empty() {
+            scope.set_folders(daemon::scope_folders(&folders)?);
+        }
+        Ok(())
+    }
+
+    /// A daemon that knows only one folder cannot parse a request with several: it refuses the whole request
+    /// ("bad request: ...") and gives nothing. Say what that means; any other error passes unchanged.
+    fn older_daemon_refusal(scope: &daemon::Scope, e: anyhow::Error) -> anyhow::Error {
+        if scope.cwds.len() > 1 && e.to_string().starts_with("bad request") {
+            return anyhow::anyhow!("the running karambit daemon is older than this command and cannot limit an access to several folders; nothing was given. Restart it with `karambit daemon stop`, or give one folder");
+        }
+        e
+    }
+
+    /// An operation that only a newer daemon knows: an older one answers "bad request: unknown variant ...".
+    /// Say what that means; any other error passes unchanged.
+    fn older_daemon_refusal_new_op(e: anyhow::Error) -> anyhow::Error {
+        if e.to_string().starts_with("bad request") {
+            return anyhow::anyhow!("the running karambit daemon is older than this command; restart it with `karambit daemon stop`, or reinstall karambit");
+        }
+        e
+    }
+
+    /// Defence in depth: the leases a daemon returns must hold exactly the folders that were asked.
+    /// If not, what was just given is ended (one revoke, which never prompts) and the grant is reported as failed.
+    fn check_returned_folders(&self, scope: &daemon::Scope, to: &lease::Grantee, leases: &[daemon::LeaseView]) -> Result<()> {
+        if leases.iter().all(|l| l.scope.folders().eq(scope.folders())) { return Ok(()); }
+        let patterns: Vec<String> = leases.iter().map(|l| l.info.name.clone()).collect();
+        match daemon::request(&self.paths, &daemon::Req::Revoke { patterns, grantee: Some(to.clone()) }) {
+            Ok(_) => bail!("the running karambit daemon did not keep the folder limit of this access; the access was ended. Restart it with `karambit daemon stop` and grant again"),
+            Err(_) => bail!("the running karambit daemon did not keep the folder limit of this access; it could NOT be ended: end it now with `karambit lease revoke`"),
+        }
+    }
+
+    /// Checks shared by the portal and folder grants and their previews; returns the scope with canonical `--cwd` folders.
+    fn resolved_grant_checked(&self, hours: f64, scope: &daemon::Scope) -> Result<daemon::Scope> {
         self.require_init()?;
         self.require_human(fence::Verb::LeaseGrant, fence::Layer::Cli)?;
         if !(hours > 0.0 && hours <= lease::MAX_HOURS) {
             bail!("lease length must be between 0 and {} hours", lease::MAX_HOURS);
         }
         let mut scope = scope.clone();
-        if let Some(c) = &scope.cwd {
-            let canon = daemon::canon_dir(c);
-            if !std::path::Path::new(&canon).is_dir() {
-                bail!("--cwd {c}: no such directory");
-            }
-            scope.cwd = Some(canon);
-        }
+        Self::canonical_folders(&mut scope)?;
         Ok(scope)
     }
 
@@ -2174,6 +2234,144 @@ mod proof_tests {
         let long = "p/".to_string() + &"n".repeat(58);
         let error = Karambit::prompt_names(&[long.clone(), long.clone(), long]).unwrap_err().to_string();
         assert!(error.contains("too many secrets for one prompt"), "{error}");
+    }
+
+    /// What a fake daemon saw: a grant with its scope, or a revoke with its names and grantee.
+    #[derive(Debug, PartialEq)]
+    enum Seen { Grant(daemon::Scope), Revoke(Vec<String>, Option<lease::Grantee>) }
+
+    #[test]
+    fn a_grant_is_not_reported_when_the_daemon_holds_other_folders() {
+        struct HookGuard;
+        impl Drop for HookGuard {
+            fn drop(&mut self) { daemon::REQUEST_HOOK.with(|h| h.borrow_mut().take()); }
+        }
+        let _guard = HookGuard;
+        let v = fixture("folders");
+        secret(&v, "test/key", Tier::Bio, false);
+        let dirs = std::env::temp_dir().join(format!("karambit-proof-folders-dirs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dirs);
+        let (a, b) = (dirs.join("a"), dirs.join("b"));
+        for d in [&a, &b] { fs::create_dir_all(d).unwrap(); }
+        let (a, b) = (fs::canonicalize(&a).unwrap().to_string_lossy().into_owned(), fs::canonicalize(&b).unwrap().to_string_lossy().into_owned());
+        // Asked in the other order: the client sends the canonical sorted list.
+        let asked = daemon::Scope { cwds: vec![b.clone(), a.clone()], ..Default::default() };
+        let to = lease::Grantee::Any;
+        fn view(scope: daemon::Scope) -> daemon::LeaseView {
+            let to = lease::Grantee::Any;
+            daemon::LeaseView {
+                info: lease::LeaseInfo { name: "test/key".into(), to_label: to.label(), to, granted: store::now(), expires: store::now() + 3600, remaining: 3600, by: "synthetic".into() },
+                scope, uses: 0, yolo: false,
+            }
+        }
+        // How the fake daemon answers a grant, and a revoke (None = the revoke fails).
+        let install = |grant: Result<Option<daemon::Scope>, &'static str>, revoke: bool| {
+            let seen = Rc::new(std::cell::RefCell::new(Vec::new()));
+            let log = seen.clone();
+            daemon::REQUEST_HOOK.with(|h| *h.borrow_mut() = Some(Box::new(move |_, req| match req {
+                daemon::Req::GrantLease { scope, .. } => {
+                    log.borrow_mut().push(Seen::Grant(scope.clone()));
+                    match &grant {
+                        Ok(answer) => Ok(json!({"leases": [view(answer.clone().unwrap_or_else(|| scope.clone()))]})),
+                        Err(text) => bail!("{text}"),
+                    }
+                }
+                daemon::Req::Revoke { patterns, grantee } => {
+                    log.borrow_mut().push(Seen::Revoke(patterns.clone(), grantee.clone()));
+                    if revoke { Ok(json!({"revoked": patterns})) } else { bail!("synthetic revoke failure") }
+                }
+                other => panic!("unexpected request {other:?}"),
+            })));
+            seen
+        };
+        let canonical = daemon::Scope { cwds: vec![a.clone(), b.clone()], ..Default::default() };
+        // The daemon returns a lease with no folder: the access is ended and the grant fails.
+        let seen = install(Ok(Some(daemon::Scope::default())), true);
+        let e = format!("{:#}", v.grant_lease(&["test/key".into()], &to, 1.0, &asked).unwrap_err());
+        assert!(e.contains("did not keep the folder limit") && e.contains("was ended"), "{e}");
+        assert_eq!(*seen.borrow(), [Seen::Grant(canonical.clone()), Seen::Revoke(vec!["test/key".into()], Some(to.clone()))]);
+        // The revoke fails too: the text says to end it by hand.
+        let seen = install(Ok(Some(daemon::Scope::default())), false);
+        let e = format!("{:#}", v.grant_lease(&["test/key".into()], &to, 1.0, &asked).unwrap_err());
+        assert!(e.contains("did not keep the folder limit") && e.contains("could NOT be ended") && e.contains("karambit lease revoke"), "{e}");
+        assert_eq!(seen.borrow().len(), 2);
+        // An older daemon cannot parse several folders: the refusal says so, and nothing is revoked.
+        let seen = install(Err("bad request: invalid type: sequence, expected a string at line 1 column 80"), true);
+        let e = format!("{:#}", v.grant_lease(&["test/key".into()], &to, 1.0, &asked).unwrap_err());
+        assert!(e.contains("older than this command") && e.contains("nothing was given"), "{e}");
+        assert_eq!(*seen.borrow(), [Seen::Grant(canonical.clone())]);
+        // A bad request for one folder is not blamed on the version, and another error passes unchanged.
+        let one = daemon::Scope { cwd: Some(a.clone()), ..Default::default() };
+        install(Err("bad request: something else"), true);
+        let e = format!("{:#}", v.grant_lease(&["test/key".into()], &to, 1.0, &one).unwrap_err());
+        assert_eq!(e, "bad request: something else");
+        install(Err("synthetic refusal"), true);
+        let e = format!("{:#}", v.grant_lease(&["test/key".into()], &to, 1.0, &asked).unwrap_err());
+        assert_eq!(e, "synthetic refusal");
+        // The daemon holds the same folders: the grant is reported, and nothing is revoked.
+        let seen = install(Ok(None), true);
+        let got = v.grant_lease(&["test/key".into()], &to, 1.0, &asked).unwrap();
+        assert_eq!((got.len(), got[0].scope.clone()), (1, canonical.clone()));
+        assert_eq!(*seen.borrow(), [Seen::Grant(canonical)]);
+        let _ = fs::remove_dir_all(&dirs);
+        fs::remove_dir_all(&v.paths.root).unwrap();
+    }
+
+    #[test]
+    fn a_folder_grant_from_an_older_daemon_is_explained() {
+        struct HookGuard;
+        impl Drop for HookGuard {
+            fn drop(&mut self) { daemon::REQUEST_HOOK.with(|h| h.borrow_mut().take()); }
+        }
+        let _guard = HookGuard;
+        let v = fixture("folder-older");
+        let dirs = std::env::temp_dir().join(format!("karambit-proof-folder-older-dirs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dirs);
+        let (a, b) = (dirs.join("a"), dirs.join("b"));
+        for d in [&a, &b] { fs::create_dir_all(d).unwrap(); }
+        let (a, b) = (fs::canonicalize(&a).unwrap().to_string_lossy().into_owned(), fs::canonicalize(&b).unwrap().to_string_lossy().into_owned());
+        let asked = daemon::Scope { cwds: vec![b, a], ..Default::default() };
+        let to = lease::Grantee::Any;
+        // An older daemon does not know the new operations: both are explained as one thing, and the text is the same.
+        let seen = Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let log = seen.clone();
+        daemon::REQUEST_HOOK.with(|h| *h.borrow_mut() = Some(Box::new(move |_, req| match req {
+            daemon::Req::FolderGrantPreview { .. } => { log.borrow_mut().push("preview".into()); bail!("bad request: unknown variant `folder_grant_preview`, expected one of `ping`, `grant_lease`") }
+            daemon::Req::FolderGrant { .. } => { log.borrow_mut().push("grant".into()); bail!("bad request: unknown variant `folder_grant`, expected one of `ping`, `grant_lease`") }
+            other => panic!("unexpected request {other:?}"),
+        })));
+        let e = format!("{:#}", v.folder_grant_preview("proj", &to, 1.0, &asked).unwrap_err());
+        assert!(e.contains("older than this command") && e.contains("karambit daemon stop"), "{e}");
+        let e = format!("{:#}", v.grant_folder_lease("proj", &to, 1.0, &asked, "digest").unwrap_err());
+        assert!(e.contains("older than this command") && e.contains("karambit daemon stop"), "{e}");
+        assert_eq!(*seen.borrow(), ["preview", "grant"]);
+        // Another error is not blamed on the version.
+        daemon::REQUEST_HOOK.with(|h| *h.borrow_mut() = Some(Box::new(|_, _| bail!("synthetic refusal"))));
+        assert_eq!(format!("{:#}", v.grant_folder_lease("proj", &to, 1.0, &asked, "digest").unwrap_err()), "synthetic refusal");
+        // A daemon that answers a grant for two folders with leases that hold none: the access is ended with exactly one revoke.
+        let seen = Rc::new(std::cell::RefCell::new(Vec::<Seen>::new()));
+        let log = seen.clone();
+        daemon::REQUEST_HOOK.with(|h| *h.borrow_mut() = Some(Box::new(move |_, req| match req {
+            daemon::Req::FolderGrant { scope, .. } => {
+                log.borrow_mut().push(Seen::Grant(scope.clone()));
+                let to = lease::Grantee::Any;
+                let lease = daemon::LeaseView {
+                    info: lease::LeaseInfo { name: "proj/key".into(), to_label: to.label(), to, granted: store::now(), expires: store::now() + 3600, remaining: 3600, by: "synthetic".into() },
+                    scope: daemon::Scope::default(), uses: 0, yolo: false,
+                };
+                Ok(json!({"prefix": "proj", "leases": [lease], "skipped_public": []}))
+            }
+            daemon::Req::Revoke { patterns, grantee } => { log.borrow_mut().push(Seen::Revoke(patterns.clone(), grantee.clone())); Ok(json!({"revoked": patterns})) }
+            other => panic!("unexpected request {other:?}"),
+        })));
+        let e = format!("{:#}", v.grant_folder_lease("proj", &to, 1.0, &asked, "digest").unwrap_err());
+        assert!(e.contains("did not keep the folder limit") && e.contains("was ended"), "{e}");
+        let seen = seen.borrow();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(matches!(&seen[0], Seen::Grant(s) if s.cwds.len() == 2));
+        assert_eq!(seen[1], Seen::Revoke(vec!["proj/key".into()], Some(to.clone())), "exactly one revoke");
+        let _ = fs::remove_dir_all(&dirs);
+        fs::remove_dir_all(&v.paths.root).unwrap();
     }
 
     #[test]
