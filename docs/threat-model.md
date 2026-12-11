@@ -396,7 +396,7 @@ are **not an OS isolation boundary**. A replaced binary, or an independent Crypt
 program using readable no-prompt key blobs, remains possible (#6). Neither typed prompts
 nor the planned daemon channel make Karambit “same-user safe.”
 
-### Required owner install ordering (not performed)
+### Required owner install ordering
 
 Retain the old trusted daemon/helper/protocol pair. Before replacing either executable,
 use that old pair to authenticate the owner and stage the new pair's pins, inside an
@@ -408,7 +408,13 @@ present, daemon pin absent), only audited helper-pin approval through the still-
 old helper may establish the serving daemon's own executable pin, no-replace and subject
 to retirement-history guards. Fresh uninitialized vault bootstrap may establish both
 pins no-replace with the same guards. Preserve helper/daemon/protocol pin pairs together
-in rollback artifacts. `install.sh` still needs the install-ordering update described here.
+in rollback artifacts. `install.sh` now performs the staging step. When an installed
+`karambit` and the vault `keys` directory exist, it runs the installed
+`karambit helper pin --stage-daemon … --stage-helper …` before it replaces the binaries,
+and it stops without replacing them if staging fails. It skips staging when the new
+binaries are byte-identical to the installed ones. It does not refuse when no installed
+`karambit` exists, and it does not run the later `karambit helper pin` that prunes the
+old hashes.
 
 ### Bootstrap increment (partial)
 
@@ -427,8 +433,10 @@ requested command, but the client controls redaction and the subsequent launch.
 It is not credential authority and does not prove which child actually executes.
 The shim/one-use launch binding (below) supersedes this trust. Run's optional SSO
 endpoint is created internally from the daemon-derived unlock proof; no DEK is
-returned by Unlock or sent by first-party clients. The legacy raw SsoOpen DEK field
-remains pending group E. Neither change removes the same-user limits above.
+returned by Unlock or sent by first-party clients. The legacy raw SsoOpen DEK field is
+no longer reachable from the wire: the `SsoOpen` variant is `#[serde(skip_deserializing)]`,
+so the request parser rejects it, and only the daemon's own Unlock path creates it.
+Neither change removes the same-user limits above.
 
 ### Mutation routing increment
 

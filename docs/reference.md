@@ -22,7 +22,7 @@ as `{"error":{...}}`. `run --status-fd N` writes one status line the command can
 `"started":true` means the command was exec'd, so a launcher failure (exit 125, `launch_failed`) is `started:false`.
 JSON output is compact unless stdout is a terminal or `--pretty` is given.
 `mv` never replaces an existing secret, refuses `aws/*` and `sources/*`, and ends temporary access on the old names; scripts and profiles that use an old name must be updated.
-`ls --brief` prints `name<TAB>access`. `call --list` shows the configured fixed tools.
+`ls --brief` prints `name<TAB>access`, plus one `<TAB>lease <who> <left>` field for each active lease. `call --list` shows the configured fixed tools.
 The old `--touch`, `--agent`, `--human-only` and `--public` flags still work.
 
 ```sh
@@ -128,9 +128,9 @@ Policy rules:
   lets named variables through for agents; adding a name is relaxing (human + Touch ID), removing one is not.
   A `.env.schema` or `.karambit.env` plain value with one of these names is refused for everyone, `env check`
   reports it, and `secure` leaves it out of the schema with a warning.
-- Agents cannot create or delete secrets, grant leases, pin the helper, recover, rotate the backup or
-  manage SSO portals and sign-in (a single table, `AGENT_DENIED_VERBS`, checked in both the CLI and the
-  daemon). `get` and `--no-redact` are human-only too; `run`, `ls` and policy-permitted reads are not.
+- Agents cannot create, rename or delete secrets, grant leases or start a folder YOLO, pin the helper,
+  recover, rotate the backup or manage SSO portals and sign-in (a single table, `AGENT_DENIED_VERBS`,
+  checked in both the CLI and the daemon). `get` and `--no-redact` are human-only too; `run`, `ls` and policy-permitted reads are not.
 - Agents can file, check and cancel an access request (`karambit request`). Listing, approving and
   denying requests is human-only (the same fence row as `lease grant`).
 - `add` Touch ID is a policy gate (`add-requires-touch`), not crypto: encryption only needs the public key.
@@ -540,7 +540,7 @@ that cannot fit the helper's 120-character names field are refused, not truncate
 Backend login/credential acquisition and `--no-redact` remain separate ceremonies.
 No helper change or helper-pin change is required.
 
-**Block agents** from the app (⋯ → Block agents, or Settings › Agents) or a **plain human
+**Block agents** from the app (⋯ → Block all agents, or Settings › Agents) or a **plain human
 terminal** (both need Touch ID). Blocking refuses access; it does not stop processes.
 `kill`/`revive` still work as aliases.
 

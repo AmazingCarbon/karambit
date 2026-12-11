@@ -29,7 +29,7 @@ bank/pin	me-touch
 ```
 
 `agents` and `public`: use now. `agents-touch`: needs temporary access from the user.
-`me-touch`: only with temporary access from the user. `--brief --json` gives `[{"name","access","lease"?}]`.
+`me-touch`: only with temporary access from the user. `--brief --json` gives `[{"name","access","lease"?,"leases"?}]`.
 
 To ask for temporary access, run `karambit request NAME... --wait` (optionally with `--hours`, `--cwd`, `--cmd`).
 The user sees the names, your process and the limits, and approves with Touch ID. Exit 0 means approved.

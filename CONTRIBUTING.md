@@ -17,7 +17,7 @@ cargo test --workspace --exclude karambit-gui
 (cd app && npm test)
 ```
 
-Tests run the same in a plain terminal, in CI and inside an AI agent session: `.cargo/config.toml` gives every test process a synthetic agent marker, and tests that need a human caller clear the agent lists in their own config.
+Tests run the same in a plain terminal, in CI and inside an AI agent session: `.cargo/config.toml` gives every test process a synthetic agent marker, and tests that need a human caller clear the agent lists in their own config. CI runs the Rust tests only on a manual run ("Run workflow"); pull requests and pushes to `main` get the secret scan, the helper and workspace build, clippy and the app's `npm test`.
 
 ## Ground rules
 

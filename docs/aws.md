@@ -90,9 +90,10 @@ karambit sso portal limit main 8h          # sign out 8 h after each sign-in (90
   daemon signs that portal out by itself and records why: `sso portals`, the app's banner and the
   agent's error all say it ended and how to sign in again, and an `sso-ended` event is logged.
   Network trouble or an AWS outage doesn't sign you out; the daemon retries every minute.
-- Optional **sign-in limit** per portal (`sso portal limit`, or Settings › AWS sign-in › Stay
-  signed in for): the daemon stops renewing and signs the portal out that long after each sign-in,
-  even if AWS would keep going. It can only make a sign-in shorter than the Identity Center session.
+- Optional **sign-in limit** per portal (`sso portal limit`, or **Stay signed in for** under
+  **Portals** in the app's AWS view): the daemon stops renewing and signs the portal out that
+  long after each sign-in, even if AWS would keep going. It can only make a sign-in shorter than
+  the Identity Center session.
   A change applies to the current sign-in too, counted from when it started (a shorter limit can
   sign out right away). Role credentials handed to agents are marked to expire no later than the
   limit, so the AWS CLI and SDKs stop using them then; a copy already handed out stays valid at AWS
@@ -104,11 +105,12 @@ karambit sso portal limit main 8h          # sign out 8 h after each sign-in (90
   profile or loosening one while signed in costs a Touch ID; an agent tightening one removes it
   from the session.
 - Adding, repointing (Touch ID) or removing a portal is human-only.
-- GUI: **Add AWS profile** (AWS SSO or pasted keys) on the Secrets list; portals, sign-in and
-  sign-out live in **Settings › AWS sign-in**. Sign-in shows the device code, opens the browser, and
-  can be cancelled until you approve there; after that the daemon's Touch ID prompt has its own
-  Cancel. A banner on the list offers one-click sign-in when a portal with profiles is signed out,
-  and says why when the sign-in ended by itself.
+- GUI: **New profile** on the AWS view opens **Add AWS profile** (AWS SSO or pasted keys); the
+  **Portals** button there manages portals, and each portal has its own **Sign in** / **Sign out**.
+  Sign-in shows the device code, opens the browser, and can be cancelled until you approve there;
+  after that the daemon's Touch ID prompt has its own Cancel. A banner on the Secrets list offers
+  one-click sign-in when a portal with profiles is signed out, and says why when the sign-in ended
+  by itself.
 
 ## Import every account/role from a portal
 
@@ -124,8 +126,8 @@ Import previews names and asks for confirmation, then one Touch ID for the batch
 Use `--yes` for non-interactive confirmation, `--region` to override the portal region,
 or `--access agents|agents-touch|me-touch` (default: **Only me + Touch ID**).
 Existing account/role profiles are skipped, never overwritten; name collisions get a suffix.
-In Settings › AWS sign-in, choose **Import all roles** on a signed-in portal, filter/check
-roles, choose access, and Import.
+In the AWS view, choose **Import roles** on a signed-in portal (or **Import all roles** under
+**Portals**), filter/check roles, choose access, and Import.
 
 **Account names.** When an import adds at least one new profile, it also saves the portal's name for
 each account it listed in `config.json`. The names are display labels only and grant no access; the app
