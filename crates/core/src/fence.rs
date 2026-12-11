@@ -160,6 +160,8 @@ pub const AGENT_DENIED_VERBS: &[Row] = &[
 /// relaxation is the `PolicyRelax`/`ConfigRelax` lookup inside the operation),
 /// `Unlock`/`Copy`/`Use` (policy-governed by `run_authorization`), the bound launch
 /// requests, `Revoke`, `SsoForget` (only reduce authority) and read-only requests.
+/// Filing, status and cancel of an access request are not categorical either: the
+/// operation itself admits only a detected agent with a kernel session, or the requesting session.
 pub(crate) fn request_verb(req: &Req) -> Option<Verb> {
     match req {
         Req::ProfileTrust { .. } => Some(Verb::ProfileTrust),
@@ -188,14 +190,15 @@ pub(crate) fn request_verb(req: &Req) -> Option<Verb> {
         Req::SsoLogout { .. } => Some(Verb::SsoLogout),
         Req::RunUnredacted { .. } => Some(Verb::NoRedact),
         Req::Shutdown => Some(Verb::DaemonStop),
-        Req::Grant { .. } | Req::GrantLease { .. } | Req::YoloStart { .. } => Some(Verb::LeaseGrant),
+        Req::Grant { .. } | Req::GrantLease { .. } | Req::YoloStart { .. } | Req::AccessRequestList | Req::AccessRequestDecide { .. } => Some(Verb::LeaseGrant),
         Req::HumanUnlock { .. } => Some(Verb::HumanUnlock),
         Req::Call { .. } | Req::Ping | Req::StatusSelftest | Req::PubKeys | Req::ChangePolicy { .. } | Req::ChangeConfig { .. }
         | Req::Unlock { .. } | Req::Copy { .. } | Req::Use { .. } | Req::LaunchPrepare { .. }
         | Req::LaunchCancel { .. } | Req::LaunchRedaction { .. } | Req::LaunchBind { .. }
         | Req::LaunchRedeem { .. } | Req::Revoke { .. } | Req::List | Req::AwsOpen { .. }
         | Req::EndTemporaryAccess { .. } | Req::YoloEnd { .. } | Req::YoloList | Req::YoloEnroll { .. } | Req::YoloForget { .. }
-        | Req::AwsClose { .. } | Req::SsoForget { .. } | Req::SsoStatus | Req::SsoOpen { .. } => None,
+        | Req::AwsClose { .. } | Req::SsoForget { .. } | Req::SsoStatus | Req::SsoOpen { .. }
+        | Req::AccessRequest { .. } | Req::AccessRequestStatus { .. } | Req::AccessRequestCancel { .. } => None,
     }
 }
 
