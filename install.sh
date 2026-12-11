@@ -3,11 +3,15 @@
 #   ~/.local/bin/karambit, ~/.local/bin/karambit-se-helper   (CLI)
 #   ~/Applications/Karambit.app                            (GUI, helper bundled inside)
 #
-# Usage: ./install.sh [--check] [--cli-only] | -h | --help
+# Usage: ./install.sh [--check] [--cli-only] [--dist DIR] | -h | --help
 #   (no flag)   preflight, then build and install the CLI, the helper and the app
 #   --check     preflight only: check the tools, build and write nothing
 #   --cli-only  install the helper and the CLI only; no app, no Node (refused when
 #               an app is already installed, see the preflight)
+#   --dist DIR  for the release workflow: preflight, build and sign as usual, then write
+#               the release files into DIR and install nothing. A relative DIR is
+#               relative to the repository (this script changes into it first).
+#               Not with --cli-only: the tarball always holds the app.
 # The preflight runs before any build step and lists every problem with its fix.
 #
 # Pin ordering (threat model, "Required owner install ordering"): while the OLD
@@ -15,12 +19,13 @@
 # and stages the NEW pair's pins. Only then are the binaries replaced. Replacing
 # first would leave no trusted helper to approve the new one.
 # Run from a plain terminal (not an agent): pin and daemon stop are human-only.
+# The activation lives in scripts/activate.sh. The release installer shares it.
 set -euo pipefail
 cd "$(dirname "$0")"
 
 usage() {
   cat <<'EOF'
-Usage: ./install.sh [--check] [--cli-only]
+Usage: ./install.sh [--check] [--cli-only] [--dist DIR]
        ./install.sh -h | --help
 
 Build Karambit and install it.
@@ -29,6 +34,9 @@ Build Karambit and install it.
   --check     check the tools only; build and install nothing
   --cli-only  build and install the CLI and the helper only; no app, no Node.
               Refused when the app is already installed: the app would stay on the old build.
+  --dist DIR  for the release workflow: check the tools, build and sign as usual, then
+              write the release files into DIR and install nothing. A relative DIR is
+              relative to the repository. Not with --cli-only.
   -h, --help  print this text
 
 Install paths: KARAMBIT_BIN_DIR (default ~/.local/bin), KARAMBIT_APP_DIR (default ~/Applications).
@@ -37,14 +45,25 @@ EOF
 
 CHECK=0
 CLI_ONLY=0
-for arg in "$@"; do
-  case "$arg" in
+DIST=""
+while [ $# -gt 0 ]; do
+  case "$1" in
     --check) CHECK=1 ;;
     --cli-only) CLI_ONLY=1 ;;
+    --dist)
+      if [ $# -lt 2 ] || [ -z "$2" ]; then echo "install.sh: --dist needs a directory" >&2; usage >&2; exit 2; fi
+      DIST="$2"
+      shift
+      ;;
     -h|--help) usage; exit 0 ;;
-    *) echo "install.sh: unknown argument: $arg" >&2; usage >&2; exit 2 ;;
+    *) echo "install.sh: unknown argument: $1" >&2; usage >&2; exit 2 ;;
   esac
+  shift
 done
+if [ -n "$DIST" ] && [ "$CLI_ONLY" = 1 ]; then
+  echo "install.sh: --dist cannot be used with --cli-only (the tarball always holds the app)" >&2
+  exit 2
+fi
 
 BIN="${KARAMBIT_BIN_DIR:-$HOME/.local/bin}"
 APPS="${KARAMBIT_APP_DIR:-$HOME/Applications}"
@@ -187,54 +206,15 @@ cmp -s "$HELPER" "$APP/Contents/MacOS/karambit-se-helper" || { echo "bundled hel
 codesign --verify --deep --strict "$APP"
 fi
 
-NEW_CLI="$TARGET/release/karambit"
-NEW_HELPER="$PWD/$HELPER"
-if [ "$CLI_ONLY" = 0 ]; then mkdir -p "$BIN" "$APPS"; else mkdir -p "$BIN"; fi
-
-if [ -x "$BIN/karambit" ] && [ -d "${KARAMBIT_DIR:-$HOME/.local/share/karambit}/keys" ]; then
-  echo "==> staging pins with the installed (trusted) pair — Touch ID"
-  if cmp -s "$NEW_CLI" "$BIN/karambit" && cmp -s "$NEW_HELPER" "$BIN/karambit-se-helper"; then
-    echo "    binaries unchanged; nothing to stage"
-  elif ! "$BIN/karambit" helper pin --stage-daemon "$NEW_CLI" --stage-helper "$NEW_HELPER"; then
-    echo "pin staging failed; NOT replacing binaries (your install is unchanged)." >&2
-    exit 1
-  fi
+VERSION="$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' crates/cli/Cargo.toml | head -1)"
+if [ -n "$DIST" ]; then
+  # Release files only: nothing is installed.
+  rc=0
+  /bin/sh scripts/pack-release.sh --version "$VERSION" --cli "$TARGET/release/karambit" --helper "$PWD/$HELPER" --app "$APP" --out "$DIST" || rc=$?
+  exit "$rc"
 fi
 
-install -m 0755 "$NEW_CLI" "$BIN/karambit"
-install -m 0755 "$NEW_HELPER" "$BIN/karambit-se-helper"
-if [ "$CLI_ONLY" = 0 ]; then
-  rm -rf "$APPS/Karambit.app"
-  cp -R "$APP" "$APPS/"
-fi
-
-# Restart the lease daemon on the new binary (ends active leases). Fresh vaults
-# (no keys yet) get their first pins from `karambit init`.
-"$BIN/karambit" daemon stop >/dev/null 2>&1 || true
-
-echo
-if [ "$CLI_ONLY" = 0 ]; then
-  echo "installed: $BIN/karambit, $BIN/karambit-se-helper, $APPS/Karambit.app"
-else
-  echo "installed: $BIN/karambit, $BIN/karambit-se-helper"
-fi
-
-# Tell the user when the bin directory is not on PATH. Shell files are never edited.
-# The note comes before `status`: that line can end the script under pipefail.
-BIN_DIR="${BIN%/}"
-case ":$PATH:" in
-  *":$BIN_DIR:"*|*":$BIN_DIR/:"*) ;;
-  *)
-    BIN_SHOW="$BIN_DIR"
-    # shellcheck disable=SC2016  # the literal $HOME is printed on purpose
-    if [ "$BIN_DIR" = "$HOME/.local/bin" ]; then BIN_SHOW='$HOME/.local/bin'; fi
-    echo
-    echo "note: $BIN_SHOW is not on your PATH, so the shell will not find 'karambit' yet."
-    echo "Add this line to ~/.zshrc, then open a new terminal:"
-    echo "  export PATH=\"$BIN_SHOW:\$PATH\""
-    echo "Or run the next command with the full path:"
-    echo "  \"$BIN_SHOW/karambit\" init --paper"
-    echo
-    ;;
-esac
-"$BIN/karambit" status | head -20
+# Activation (pin staging, install, daemon stop, PATH note) is shared with the release installer.
+set -- --cli "$TARGET/release/karambit" --helper "$PWD/$HELPER" --bin-dir "$BIN" --app-dir "$APPS"
+if [ "$CLI_ONLY" = 0 ]; then set -- "$@" --app "$APP"; fi
+/bin/sh scripts/activate.sh "$@"
