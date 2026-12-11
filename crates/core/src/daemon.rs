@@ -202,6 +202,22 @@ pub enum Req {
     AccessRequestList,
     /// Human only: approve (one Touch ID through `grant_leases`) or deny. A request is decided once.
     AccessRequestDecide { id: String, approve: bool },
+    /// Human only: what a portal grant covers now, as the daemon resolves it. No prompt, no change.
+    PortalGrantPreview {
+        portal: String,
+        /// Only the profiles in these AWS account ids. Empty: the whole portal.
+        #[serde(default)] accounts: Vec<String>,
+        grantee: Grantee, hours: f64, #[serde(default)] scope: Scope,
+    },
+    /// Human only: temporary access to every non-public profile of one signed-in SSO portal, one Touch ID.
+    /// The daemon resolves the profile list from the portal name; the request cannot carry names.
+    /// `expect` is the `digest` of the preview the human read: another list, level or limit refuses before the prompt.
+    PortalGrant {
+        portal: String,
+        /// Only the profiles in these AWS account ids. Empty: the whole portal.
+        #[serde(default)] accounts: Vec<String>,
+        grantee: Grantee, hours: f64, #[serde(default)] scope: Scope, expect: String,
+    },
     /// End all temporary authority matching key names or folder paths.
     EndTemporaryAccess { patterns: Vec<String> },
     /// Mutation callbacks only. Never accept a DEK or coverage change from the socket.
@@ -1736,7 +1752,8 @@ fn handle_as_scoped(p: &Paths, st: &Ctx, peer: agent::Peer, req: Req, http_port:
         Req::HelperPin { .. } => Some("daemon-helper-pin"),
         Req::PubKeys => Some("daemon-pubkeys"),
         Req::StatusSelftest => Some("daemon-status-selftest"),
-        Req::Grant { .. } | Req::GrantLease { .. } => Some("daemon-grant"),
+        Req::Grant { .. } | Req::GrantLease { .. } | Req::PortalGrant { .. } => Some("daemon-grant"),
+        Req::PortalGrantPreview { .. } => Some("daemon-portal-grant-preview"),
         Req::YoloStart { .. } => Some("daemon-yolo-start"),
         Req::AccessRequest { .. } => Some("daemon-access-request"),
         Req::AccessRequestDecide { .. } => Some("daemon-access-request-decide"),
@@ -1773,6 +1790,8 @@ fn handle_as_scoped(p: &Paths, st: &Ctx, peer: agent::Peer, req: Req, http_port:
         Req::Unlock { names, .. } | Req::Use { names, .. } | Req::HumanUnlock { names } | Req::GrantLease { names, .. } | Req::AccessRequest { names, .. } => names.clone(),
         // Lock, copy, drop: no I/O under it.
         Req::AccessRequestDecide { id, .. } | Req::AccessRequestCancel { id } => st.lock().unwrap().requests.get(id).map(|r| r.names.clone()).unwrap_or_default(),
+        // The registered profiles of the portal (what the daemon will resolve): lock, copy, drop, no I/O under it.
+        Req::PortalGrantPreview { portal, .. } | Req::PortalGrant { portal, .. } => portal_registered_names(&st.lock().unwrap(), portal),
         Req::AwsOpen { profile, .. } => vec![profile.clone()],
         Req::SsoOpen { name, .. } => vec![name.clone()],
         Req::SsoRegister { profiles } | Req::SsoSet { profiles, .. } => profiles.iter().map(|r| r.name.clone()).collect(),
@@ -3422,6 +3441,41 @@ impl AccessRequest {
     }
 }
 
+/// One profile a portal grant covers.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct PortalGrantProfile { pub name: String, pub account: String, pub role: String, pub tier: store::Tier, pub agent_allowed: bool }
+
+/// What a portal grant covers. The daemon fills every field.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct PortalGrantView {
+    pub portal: String,
+    pub start_url: String,
+    pub region: String,
+    /// The account filter as the daemon holds it: sorted, without duplicates. Empty: the whole portal.
+    #[serde(default)]
+    pub accounts: Vec<String>,
+    /// Covered profiles, sorted by name. Public ones are in `skipped_public`.
+    pub profiles: Vec<PortalGrantProfile>,
+    pub skipped_public: Vec<String>,
+    pub grantee: Grantee,
+    /// The text the Touch ID prompt shows for the grantee.
+    pub grantee_label: String,
+    pub hours: f64,
+    /// Canonical: the limits as they will be held.
+    pub scope: Scope,
+    /// `scope.label()`
+    pub scope_label: String,
+    /// When the access ends if it is given now.
+    pub expires: u64,
+    /// The names text the Touch ID prompt will show.
+    pub prompt: String,
+    /// True when `prompt` lists the profile names; false when it is the daemon's summary (the list did not fit).
+    #[serde(default)]
+    pub names_in_prompt: bool,
+    /// Binds a grant to this exact list, these levels and these limits.
+    pub digest: String,
+}
+
 /// Pure, under the lock, no I/O: expire and forget. Returns (id, names) of each request that
 /// expired now, so the caller can log it after the lock is dropped.
 fn sweep_requests(g: &mut State, t: u64) -> Vec<(String, Vec<String>)> {
@@ -3649,7 +3703,7 @@ fn access_request_decide(p: &Paths, st: &Mutex<State>, peer: &agent::Peer, id: &
     };
     // Whatever happens next, the request must leave Deciding below: no `?` before that.
     let result = check_agent_access(p, st, &a.requester).and_then(|()| {
-        let context = GrantContext { expect: Some((a.files, a.scope.clone())), summary: Some(a.summary), grantee_label: Some(a.label) };
+        let context = GrantContext { expect: Some((a.files, a.scope.clone())), summary: Some(a.summary), grantee_label: Some(a.label), ..Default::default() };
         grant_leases(p, st, peer, a.names.clone(), a.grantee.clone(), a.hours, a.scope.clone(), context)
     });
     {
@@ -3665,16 +3719,25 @@ fn access_request_decide(p: &Paths, st: &Mutex<State>, peer: &agent::Peer, id: &
 }
 
 
-/// Extra inputs for a grant that comes from an approved access request.
+/// A check that runs under the State lock after the prompt.
+type StillCheck = Box<dyn Fn(&State) -> Result<()>>;
+
+/// Extra inputs for a grant that comes from an approved access request or a portal grant.
 /// `GrantContext::default()` is a plain `lease grant`.
 #[derive(Default)]
 struct GrantContext {
     /// Files and limits as the human saw them. Any difference refuses before the prompt.
     expect: Option<(Vec<store::SecretFile>, Scope)>,
+    /// The two refusal texts for a failed `expect`: a limit differs, a file differs.
+    /// None = the access-request wording.
+    expect_refusal: Option<(&'static str, &'static str)>,
     /// Daemon-built names text for a list that does not fit the prompt field. None = refuse such a list.
     summary: Option<String>,
     /// Prompt text for the grantee. None = `grantee.label()`.
     grantee_label: Option<String>,
+    /// Checked under the State lock after the prompt, right after the file snapshot and before
+    /// any lease is stored. An error refuses the whole grant. None = no extra check.
+    still: Option<StillCheck>,
 }
 
 /// A lease scope as it is held: canonical folder, pinned commands. Shells and bare interpreters are refused.
@@ -3689,27 +3752,33 @@ fn canonical_scope(mut scope: Scope) -> Result<Scope> {
     Ok(scope)
 }
 
+/// Who a lease may be for: the session root of a `Session` grantee, `None` for the others. A human cache and a bad agent kind are refused.
+fn lease_grantee_root(grantee: &Grantee) -> Result<Option<(i32, u64)>> {
+    Ok(match grantee {
+        Grantee::Human => bail!("human caches require HumanUnlock"),
+        Grantee::Session(s) => Some(crate::resolve_session_root(s)?),
+        Grantee::Kind(k) if k.is_empty() || !k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') => bail!("invalid agent kind"),
+        _ => None,
+    })
+}
+
 /// Grant per-key leases: one Touch ID for the batch, the unwrapped keys stay in daemon memory.
-/// Shared by `GrantLease` and approved access requests. State is never held across
+/// Shared by `GrantLease`, approved access requests and the portal grant. State is never held across
 /// the prompt or file I/O; the lease revision and the files are rechecked after the prompt.
 #[allow(clippy::too_many_arguments)]
 fn grant_leases(p: &Paths, st: &Mutex<State>, peer: &agent::Peer, names: Vec<String>, grantee: Grantee, hours: f64, scope: Scope, context: GrantContext) -> Result<Vec<LeaseView>> {
     let revision = st.lock().unwrap().lease_revision;
     if !(hours > 0.0 && hours <= crate::lease::MAX_HOURS) { bail!("invalid lease hours"); }
-    let root = match &grantee {
-        Grantee::Human => bail!("human caches require HumanUnlock"),
-        Grantee::Session(s) => Some(crate::resolve_session_root(s)?),
-        Grantee::Kind(k) if k.is_empty() || !k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') => bail!("invalid agent kind"),
-        _ => None,
-    };
+    let root = lease_grantee_root(&grantee)?;
     let scope = canonical_scope(scope)?;
+    let (limit_refusal, file_refusal) = context.expect_refusal.unwrap_or(("a folder or command limit changed since the request; file a new request", "a secret changed since the request; file a new request"));
     if let Some((_, want)) = &context.expect && scope != *want {
-        bail!("a folder or command limit changed since the request; file a new request");
+        bail!("{limit_refusal}");
     }
     let cfg = store::load_config(p)?;
     let files = names.iter().map(|name| store::load_secret(p, name)).collect::<Result<Vec<_>>>()?;
     if let Some((want, _)) = &context.expect && files != *want {
-        bail!("a secret changed since the request; file a new request");
+        bail!("{file_refusal}");
     }
     let files: Vec<_> = files.into_iter().filter(|f| !f.is_public()).collect();
     if files.is_empty() { bail!("nothing to lease"); }
@@ -3735,6 +3804,7 @@ fn grant_leases(p: &Paths, st: &Mutex<State>, peer: &agent::Peer, names: Vec<Str
     for (f, dek) in files.iter().zip(&deks) { crate::crypto::open(dek, f)?; }
     let mut g = st.lock().unwrap();
     check_lease_snapshot(p, &g, revision, &files)?;
+    if let Some(still) = &context.still { still(&g)?; }
     if let Some(f) = files.iter().find(|f| !g.leases.has_room(&f.name, &grantee)) {
         bail!("{} already has {} temporary accesses; end one first", f.name, crate::lease::MAX_PER_SECRET);
     }
@@ -3748,6 +3818,159 @@ fn grant_leases(p: &Paths, st: &Mutex<State>, peer: &agent::Peer, names: Vec<Str
         g.leases.put(Held { info, dek, root, scope: scope.clone(), uses: 0 })?;
     }
     Ok(out)
+}
+
+/// Registered profile names of one portal, sorted. Pure, under the lock.
+fn portal_registered_names(g: &State, portal: &str) -> Vec<String> {
+    let mut names: Vec<String> = g.sso_profiles.iter().filter(|(_, r)| r.profile.portal == portal).map(|(n, _)| n.clone()).collect();
+    names.sort();
+    names
+}
+
+/// (name, registration revision) of every registered profile of one portal, sorted.
+fn portal_registrations(g: &State, portal: &str) -> Vec<(String, u64)> {
+    portal_registered_names(g, portal).into_iter().map(|n| { let revision = g.registration_revision(&n); (n, revision) }).collect()
+}
+
+/// What a portal grant covers, resolved by the daemon alone. Preview and grant both build it.
+struct PortalGrantPlan {
+    portal: String,
+    start_url: String,
+    region: String,
+    /// The account filter: sorted, without duplicates. Empty: the whole portal.
+    accounts: Vec<String>,
+    /// Covered (non-public) registrations and their files, in the same order (sorted by name).
+    regs: Vec<crate::sso::SsoReg>,
+    files: Vec<store::SecretFile>,
+    public: Vec<String>,
+    scope: Scope,
+    session_revision: u64,
+    /// Every registered profile of the portal with its registration revision, sorted.
+    registered: Vec<(String, u64)>,
+    summary: String,
+    prompt: String,
+    digest: String,
+}
+
+/// Resolve a portal grant. Every refusal is before any prompt; nothing in State or on disk changes.
+/// The profile list comes only from the daemon's own registrations, never from the request.
+fn portal_grant_plan(p: &Paths, st: &Mutex<State>, portal: &str, accounts: &[String], grantee: &Grantee, hours: f64, scope: Scope) -> Result<PortalGrantPlan> {
+    crate::sso::validate_portal_name(portal)?;
+    for a in accounts { crate::sso::validate_account(a)?; }
+    let mut accounts = accounts.to_vec();
+    accounts.sort();
+    accounts.dedup();
+    if !(hours > 0.0 && hours <= crate::lease::MAX_HOURS) { bail!("invalid lease hours"); }
+    lease_grantee_root(grantee)?;
+    let scope = canonical_scope(scope)?;
+    // The prompt shows these two fields, and the helper cuts each at 120 characters.
+    let (grantee_label, scope_label) = (grantee.label(), scope.label());
+    if [&grantee_label, &scope_label].iter().any(|f| crate::platform::helper::prompt_param(f) != **f) {
+        bail!("lease scope too long for one prompt; grant fewer scripts or commands");
+    }
+    let cfg = store::load_config(p)?;
+    let pc = cfg.sso_portals.get(portal).ok_or_else(|| anyhow!("no SSO portal named {portal:?} (see `karambit aws sso portals`)"))?;
+    let (portal, start_url, region, session_revision, registered, mut regs) = {
+        let g = st.lock().unwrap();
+        let session = g.sso.get(portal).ok_or_else(|| portal_gone(&g, portal))?;
+        if session.limit_passed() || session.start_url != pc.start_url || session.region != pc.region {
+            bail!("AWS SSO portal {portal} must be signed in again: sign in from the Karambit app, or run `karambit aws sso login {portal}`");
+        }
+        let regs: Vec<crate::sso::SsoReg> = g.sso_profiles.values().filter(|r| session.serves(&r.profile)).cloned().collect();
+        // Text below uses the daemon's own record of the portal, not the request string.
+        (session.portal.clone(), session.start_url.clone(), session.region.clone(), g.session_revision(portal), portal_registrations(&g, &session.portal), regs)
+    };
+    if regs.is_empty() { bail!("portal {portal} has no AWS profiles: add or import them first (`karambit aws import --portal {portal}`)"); }
+    regs.sort_by(|a, b| a.name.cmp(&b.name));
+    if !accounts.is_empty() {
+        // Every chosen account must be held by a profile this portal serves: an unknown account and one only another portal has are the same refusal.
+        let missing: Vec<&str> = accounts.iter().filter(|a| !regs.iter().any(|r| r.profile.account_id == **a)).map(String::as_str).collect();
+        if !missing.is_empty() { bail!("portal {portal} has no profile in account{} {}", if missing.len() == 1 { "" } else { "s" }, missing.join(", ")); }
+        // Only the chosen accounts are read, checked and granted: a problem elsewhere in the portal does not block this grant.
+        regs.retain(|r| accounts.binary_search(&r.profile.account_id).is_ok());
+    }
+    // Files are read outside the lock. A failing profile does not stop the scan: the refusal names every one.
+    let (mut problems, mut covered, mut files, mut public) = (vec![], vec![], vec![], vec![]);
+    for reg in regs {
+        match store::load_secret(p, &reg.name) {
+            Err(_) => problems.push(format!("{}: not in the vault", reg.name)),
+            Ok(f) if f.is_public() => public.push(reg.name),
+            Ok(f) if f.tier != reg.tier || f.agent_allowed != reg.agent_allowed => problems.push(format!("{}: its access level changed since sign-in; sign in to the portal again", reg.name)),
+            Ok(f) => { files.push(f); covered.push(reg); }
+        }
+    }
+    {
+        let g = st.lock().unwrap();
+        for r in &covered {
+            if !g.leases.has_room(&r.name, grantee) { problems.push(format!("{}: already has {} temporary accesses; end one first", r.name, crate::lease::MAX_PER_SECRET)); }
+        }
+    }
+    if !problems.is_empty() { bail!("nothing was given for portal {portal}: {}", problems.join("; ")); }
+    if covered.is_empty() { bail!("nothing to lease: every profile of portal {portal}{} is public", if accounts.is_empty() { "" } else { " in the chosen accounts" }); }
+    let names: Vec<String> = covered.iter().map(|r| r.name.clone()).collect();
+    // Built from the counts, the daemon's own portal name and the account ids of its own registrations: never from the request strings.
+    let n = names.len();
+    let profiles_text = format!("{n} profile{}", if n == 1 { "" } else { "s" });
+    let summary = if accounts.is_empty() { format!("{profiles_text} in portal {portal}") } else {
+        let mut ids: Vec<&str> = covered.iter().map(|r| r.profile.account_id.as_str()).collect();
+        ids.sort();
+        ids.dedup();
+        let listed = format!("{profiles_text} in portal {portal}, account{} {}", if ids.len() == 1 { "" } else { "s" }, ids.join(", "));
+        if crate::platform::helper::prompt_param(&listed) == listed { listed } else { format!("{profiles_text} in {} account{} of portal {portal}", ids.len(), if ids.len() == 1 { "" } else { "s" }) }
+    };
+    let prompt = approval_names_or(&names, Some(&summary))?;
+    let rows: Vec<(&str, &str, &str, &store::SecretFile)> = covered.iter().zip(&files).map(|(r, f)| (r.name.as_str(), r.profile.account_id.as_str(), r.profile.role_name.as_str(), f)).collect();
+    let digest = crate::sso::sha256_hex(&serde_json::to_vec(&("portal-grant-v1", &portal, &start_url, &region, &accounts, &rows, &public, grantee, hours, &scope))?);
+    Ok(PortalGrantPlan { portal, start_url, region, accounts, regs: covered, files, public, scope, session_revision, registered, summary, prompt, digest })
+}
+
+/// Human only (the fence ran): what a portal grant covers now. No prompt, no change.
+fn portal_grant_preview(p: &Paths, st: &Mutex<State>, portal: &str, accounts: &[String], grantee: &Grantee, hours: f64, scope: Scope) -> Result<Value> {
+    let plan = portal_grant_plan(p, st, portal, accounts, grantee, hours, scope)?;
+    let profiles = plan.regs.iter().zip(&plan.files)
+        .map(|(r, f)| PortalGrantProfile { name: r.name.clone(), account: r.profile.account_id.clone(), role: r.profile.role_name.clone(), tier: f.tier, agent_allowed: f.agent_allowed })
+        .collect();
+    let view = PortalGrantView {
+        portal: plan.portal, start_url: plan.start_url, region: plan.region, accounts: plan.accounts, profiles, skipped_public: plan.public,
+        grantee: grantee.clone(), grantee_label: grantee.label(), hours, scope_label: plan.scope.label(), scope: plan.scope,
+        expires: now() + (hours * 3600.0).round() as u64, names_in_prompt: plan.prompt != plan.summary, prompt: plan.prompt, digest: plan.digest,
+    };
+    Ok(serde_json::to_value(view)?)
+}
+
+/// Human only (the fence ran): temporary access to every non-public profile of one signed-in portal,
+/// one Touch ID through `grant_leases`. `expect` is the digest of the preview the human read.
+#[allow(clippy::too_many_arguments)]
+fn portal_grant(p: &Paths, st: &Mutex<State>, peer: &agent::Peer, portal: &str, accounts: &[String], grantee: &Grantee, hours: f64, scope: Scope, expect: &str) -> Result<Value> {
+    let plan = portal_grant_plan(p, st, portal, accounts, grantee, hours, scope)?;
+    if plan.digest != expect {
+        bail!("portal {} changed since the list was shown (profiles, access levels or limits); nothing was given. Run it again to see the current list", plan.portal);
+    }
+    let names: Vec<String> = plan.regs.iter().map(|r| r.name.clone()).collect();
+    let (name, session_revision, registered) = (plan.portal.clone(), plan.session_revision, plan.registered.clone());
+    // Under the State lock after the prompt: a sign-out, a new sign-in, or a profile added,
+    // removed or re-registered while the prompt was open gives no lease.
+    let still = move |g: &State| -> Result<()> {
+        if g.sso.get(&name).is_some_and(|s| !s.limit_passed()) && g.session_revision(&name) == session_revision && portal_registrations(g, &name) == registered { return Ok(()); }
+        bail!("AWS SSO state changed during approval; nothing was given. Run it again")
+    };
+    let context = GrantContext {
+        expect: Some((plan.files.clone(), plan.scope.clone())),
+        expect_refusal: Some((
+            "a folder or command limit changed since the list was shown; nothing was given. Run it again",
+            "a profile changed since the list was shown; nothing was given. Run it again",
+        )),
+        summary: Some(plan.summary.clone()),
+        grantee_label: None,
+        still: Some(Box::new(still)),
+    };
+    let leases = grant_leases(p, st, peer, names.clone(), grantee.clone(), hours, plan.scope.clone(), context)?;
+    // The leases are live: an audit failure is reported, never turned into a refusal.
+    let detail = json!({"portal": plan.portal, "accounts": plan.accounts, "to": grantee.label(), "grantee": grantee, "hours": hours, "expires": leases.first().map(|l| l.info.expires), "scope": plan.scope, "skipped_public": plan.public});
+    if let Err(e) = crate::audit::log(p, crate::audit::Event { action: "portal-grant", secrets: &names, caller: &peer.caller, detail, result: &Ok(()) }) {
+        eprintln!("karambit: daemon audit event failed: {e:#}");
+    }
+    Ok(json!({"portal": plan.portal, "accounts": plan.accounts, "leases": leases, "skipped_public": plan.public}))
 }
 
 fn handle_effect(p: &Paths, st: &Ctx, peer: agent::Peer, req: Req, http_port: u16) -> Result<Value> {
@@ -4113,6 +4336,8 @@ fn handle_effect(p: &Paths, st: &Ctx, peer: agent::Peer, req: Req, http_port: u1
         Req::AccessRequestCancel { id } => access_request_cancel(p, st, &peer, &id),
         Req::AccessRequestList => access_request_list(p, st),
         Req::AccessRequestDecide { id, approve } => access_request_decide(p, st, &peer, &id, approve),
+        Req::PortalGrantPreview { portal, accounts, grantee, hours, scope } => portal_grant_preview(p, st, &portal, &accounts, &grantee, hours, scope),
+        Req::PortalGrant { portal, accounts, grantee, hours, scope, expect } => portal_grant(p, st, &peer, &portal, &accounts, &grantee, hours, scope, &expect),
         Req::Use { names, cmd } => {
             for name in &names {
                 crate::policy::enforce_args(p, &peer.caller, crate::policy::Action::Run, crate::policy::Subject::Secret(name.clone()), &json!({"names":names,"cmd":cmd,"pid":peer.pid}))?;
@@ -8676,6 +8901,8 @@ mod capability_fence_tests {
             (Verb::LeaseGrant, Req::Grant { leases: vec![GrantItem { name: "test/bio".into(), dek: B64.encode([1; 32]), to: Grantee::Any, root: None, expires: u64::MAX, scope: Scope::default(), by: "forged".into() }] }),
             (Verb::LeaseGrant, Req::AccessRequestList),
             (Verb::LeaseGrant, Req::AccessRequestDecide { id: "000000000000".into(), approve: true }),
+            (Verb::LeaseGrant, Req::PortalGrantPreview { portal: "main".into(), accounts: vec![], grantee: Grantee::Any, hours: 1.0, scope: Scope::default() }),
+            (Verb::LeaseGrant, Req::PortalGrant { portal: "main".into(), accounts: vec![], grantee: Grantee::Any, hours: 1.0, scope: Scope::default(), expect: "synthetic".into() }),
             (Verb::HumanUnlock, Req::HumanUnlock { names: vec!["test/bio".into()] }),
             (Verb::KeysUpgrade, Req::UpgradeKeys),
             (Verb::HelperPin, Req::HelperPin { stage_daemon: None, stage_helper: None }),
@@ -12854,3 +13081,7 @@ mod build_and_policy_report_tests {
 #[cfg(all(test, debug_assertions))]
 #[path = "../tests/sso_import/mod.rs"]
 mod sso_import_tests;
+
+#[cfg(test)]
+#[path = "../tests/portal_grant/mod.rs"]
+mod portal_grant_tests;

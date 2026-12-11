@@ -761,6 +761,39 @@ impl Karambit {
         })
     }
 
+    /// What `lease grant --portal` covers now, as the daemon resolves it. Human-only. No prompt.
+    pub fn portal_grant_preview(&self, portal: &str, accounts: &[String], to: &lease::Grantee, hours: f64, scope: &daemon::Scope) -> Result<daemon::PortalGrantView> {
+        let scope = self.portal_grant_checked(hours, scope)?;
+        let r = daemon::request(&self.paths, &daemon::Req::PortalGrantPreview { portal: portal.into(), accounts: accounts.to_vec(), grantee: to.clone(), hours, scope })?;
+        Ok(serde_json::from_value(r)?)
+    }
+
+    /// Temporary access to every non-public profile of a signed-in SSO portal: one Touch ID in the daemon.
+    /// `expect` is the `digest` of the preview the human read. A snapshot: profiles imported later are not covered.
+    pub fn grant_portal_lease(&self, portal: &str, accounts: &[String], to: &lease::Grantee, hours: f64, scope: &daemon::Scope, expect: &str) -> Result<Vec<daemon::LeaseView>> {
+        let scope = self.portal_grant_checked(hours, scope)?;
+        let r = daemon::request(&self.paths, &daemon::Req::PortalGrant { portal: portal.into(), accounts: accounts.to_vec(), grantee: to.clone(), hours, scope, expect: expect.into() })?;
+        Ok(serde_json::from_value(r["leases"].clone())?)
+    }
+
+    /// Checks shared by the portal grant and its preview; returns the scope with a canonical `--cwd`.
+    fn portal_grant_checked(&self, hours: f64, scope: &daemon::Scope) -> Result<daemon::Scope> {
+        self.require_init()?;
+        self.require_human(fence::Verb::LeaseGrant, fence::Layer::Cli)?;
+        if !(hours > 0.0 && hours <= lease::MAX_HOURS) {
+            bail!("lease length must be between 0 and {} hours", lease::MAX_HOURS);
+        }
+        let mut scope = scope.clone();
+        if let Some(c) = &scope.cwd {
+            let canon = daemon::canon_dir(c);
+            if !std::path::Path::new(&canon).is_dir() {
+                bail!("--cwd {c}: no such directory");
+            }
+            scope.cwd = Some(canon);
+        }
+        Ok(scope)
+    }
+
     /// Start one RAM-only folder access. Replaces only this folder and grantee.
     pub fn yolo_start(&self, path: &str, to: &lease::Grantee, hours: f64) -> Result<Vec<daemon::YoloView>> {
         self.require_human(fence::Verb::LeaseGrant, fence::Layer::Cli)?;
