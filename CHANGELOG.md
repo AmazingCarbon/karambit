@@ -16,6 +16,12 @@ All notable changes to Karambit are listed here. The format follows
 - App YOLO dialog, folder and key tags, per-agent banners and Status rows with separate End buttons.
   The dialog defaults to 6 hours. A dedicated helper approval names Only me keys and keys added later;
   the upgrade requires the normal helper and daemon re-pin.
+- Access requests: `karambit request NAME... [--hours --cwd --cmd --script --uses --wait]` lets a detected
+  agent ask for temporary access. `request status|cancel ID` work for the requesting session only. The
+  human-only `request ls|approve|deny` and the app badge and dialog show the names, access levels, requester
+  and limits that the daemon reads. One Touch ID approves a lease for that agent session, and a request ends
+  after 10 minutes. The agent cannot add text and the helper does not change. An agent chooses when a request
+  appears, so read the list before you approve.
 - `install.sh` signs the binaries with the hardened runtime (ad-hoc). A same-user debugger can't attach to the
   daemon, and `DYLD_*` injection is ignored.
 - `karambit mv OLD NEW` renames a secret, and `karambit mv OLD/ NEW/` moves a folder. Value, access
@@ -40,6 +46,9 @@ All notable changes to Karambit are listed here. The format follows
 
 ### Changed
 
+- An Only me + Touch ID AWS SSO profile can be used by an agent that holds temporary access you approved for
+  that profile (a lease or an approved request). Without it the refusal is unchanged. This removes the
+  earlier rule that such a profile was refused to agents even with a lease.
 - App dialogs, navigation, panels, menus and new temporary access rows use subtle entrance motion.
   Background refresh does not replay list, panel or existing access-row entrances. Reduce Motion disables motion.
 - Granting a lease to one agent no longer replaces another agent's lease on the same secret.

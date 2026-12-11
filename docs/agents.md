@@ -29,7 +29,12 @@ bank/pin	me-touch
 ```
 
 `agents` and `public`: use now. `agents-touch`: needs temporary access from the user.
-`me-touch`: never, unless the user has started a folder YOLO for you. `--brief --json` gives `[{"name","access","lease"?,"leases"?}]`.
+`me-touch`: only with temporary access from the user. `--brief --json` gives `[{"name","access","lease"?,"leases"?}]`.
+
+To ask for temporary access, run `karambit request NAME... --wait` (optionally with `--hours`, `--cwd`, `--cmd`).
+The user sees the names, your process and the limits, and approves with Touch ID. Exit 0 means approved.
+Exit 125 with `request_denied` or `request_expired` means stop and tell the user. You cannot add a message to a
+request. Never loop.
 
 A refusal, with `--json` or `KARAMBIT_FORMAT=json` (stderr, one line):
 

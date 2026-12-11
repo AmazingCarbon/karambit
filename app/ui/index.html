@@ -21,6 +21,7 @@
       <button class="tab" data-view="status" title="Status (⌘6)" aria-keyshortcuts="Meta+6"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.8 13.5 4v4c0 3.2-2.4 5.4-5.5 6.2C4.9 13.4 2.5 11.2 2.5 8V4z"/><path d="m5.6 8 1.7 1.7 3.2-3.4"/></svg><span class="tab-label">Status</span><span class="tab-n bad" id="status-badge" title="Agents blocked" hidden>!</span></button>
     </nav>
     <div class="side-foot">
+      <button type="button" id="requests-badge" class="chip warn requests-badge" hidden><span class="dot"></span><span class="chip-text" id="requests-badge-text"></span></button>
       <span id="health" class="chip" role="status"><span class="dot"></span><span class="chip-text">Checking…</span></span>
     </div>
   </aside>
@@ -558,6 +559,16 @@
       <p class="hint">Ends at its end time, when you click End, when you block agents, or when the Karambit daemon restarts. Never makes a key public and never turns redaction off. Agent access does not end on screen lock.</p>
       <div class="actions"><span class="muted small">Touch ID is asked once to confirm.</span><button type="button" class="btn" id="yolo-cancel">Cancel</button><button type="button" class="btn danger" id="yolo-start">Start YOLO</button></div>
     </form>
+  </dialog>
+  <dialog id="requests-dialog" class="wide" aria-labelledby="requests-title">
+    <h2 id="requests-title">Access requests</h2>
+    <div class="banner bad has-icon" id="requests-warn">
+      <svg class="banner-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 1 0 0-13z"/><path d="M8 7.3v4"/><path d="M8 4.9v.01"/></svg>
+      <span>An agent filed these requests, at a time it chose. Read each list before you approve. Approve gives that agent session the listed secrets for the time shown.</span>
+    </div>
+    <div id="requests-list" class="requests-list"></div>
+    <p class="hint">A request ends after 10 minutes, when you deny it, or when you block agents. Approve asks for Touch ID once.</p>
+    <div class="actions"><button type="button" class="btn" id="requests-close">Close</button></div>
   </dialog>
   <dialog id="palette-dialog" aria-labelledby="palette-title"><h2 id="palette-title" class="sr-only">Find anything</h2>
     <label class="sr-only" for="palette-query">Search folders, secrets and sources</label><input id="palette-query" role="combobox" aria-controls="palette-results" aria-expanded="true" aria-autocomplete="list" type="search" placeholder="Find a folder, secret or source" autocomplete="off">

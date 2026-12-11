@@ -191,6 +191,17 @@ pub enum Req {
     YoloStart { path: String, #[serde(rename = "to")] grantee: Grantee, hours: f64 },
     YoloEnd { path: String, #[serde(default, rename = "to")] grantee: Option<Grantee> },
     YoloList,
+    /// Agent only: ask the human for temporary access to exact secret names. The grantee is the
+    /// caller's own kernel session; a request cannot name another grantee and carries no free text.
+    AccessRequest { names: Vec<String>, hours: f64, #[serde(default)] scope: Scope },
+    /// The requesting session only: pending, approved, denied, failed or expired.
+    AccessRequestStatus { id: String },
+    /// The requesting session only: withdraw a pending request.
+    AccessRequestCancel { id: String },
+    /// Human only: pending requests, with levels and requester identity read by the daemon.
+    AccessRequestList,
+    /// Human only: approve (one Touch ID through `grant_leases`) or deny. A request is decided once.
+    AccessRequestDecide { id: String, approve: bool },
     /// End all temporary authority matching key names or folder paths.
     EndTemporaryAccess { patterns: Vec<String> },
     /// Mutation callbacks only. Never accept a DEK or coverage change from the socket.
@@ -1193,6 +1204,10 @@ pub(crate) struct State {
     leases: Leases,
     yolos: std::collections::BTreeMap<(String, Grantee), Yolo>,
     lease_revision: u64,
+    /// Access requests by id. RAM only, nothing on disk.
+    requests: std::collections::BTreeMap<String, AccessRequest>,
+    /// (session root, time) of each stored filing inside the rate window. RAM only.
+    request_filings: Vec<((i32, u64), u64)>,
     /// Human self-leases ("Only me + Touch ID"): no scope, ended when the screen locks.
     human: HashMap<(i32, u64, String), Held>,
     aws: HashMap<String, AwsEp>,
@@ -1215,6 +1230,7 @@ impl State {
         // Pending launches are in-flight until the sweep burns them. Burned
         // tombstones do not keep an otherwise idle daemon alive.
         !self.leases.is_empty() || !self.yolos.is_empty() || !self.human.is_empty() || !self.aws.is_empty()
+            || self.requests.values().any(|r| r.phase == RequestPhase::Pending)
             || self.sso.values().any(|s| s.refresh_token.is_some() || s.access_expires_at > at)
             || self.pending_launches.has_pending() || self.pending_launches.has_live_bound(at)
     }
@@ -1471,6 +1487,7 @@ pub fn serve(p: Paths) -> Result<()> {
             std::thread::sleep(Duration::from_secs(5));
             expire_launches(&p, &st, now());
             let has_human = expire_leases(&p, &st, now());
+            expire_requests(&p, &st, now());
             // End human self-leases the moment the screen locks (probe outside the lock).
             if has_human && launch_scope(|| crate::platform::helper::screen_locked(&p.keys())) {
                 let dropped = {
@@ -1647,6 +1664,16 @@ fn approval_names(names: &[String]) -> Result<String> {
     Ok(text)
 }
 
+/// `approval_names`, or the daemon-built `summary` when the list does not fit the prompt field.
+/// The summary never holds caller text. Without one, a list that does not fit is refused.
+fn approval_names_or(names: &[String], summary: Option<&str>) -> Result<String> {
+    match (approval_names(names), summary) {
+        (Ok(text), _) => Ok(text),
+        (Err(_), Some(s)) if crate::platform::helper::prompt_param(s) == s => Ok(s.to_string()),
+        (Err(e), _) => Err(e),
+    }
+}
+
 /// Replace the diagnostic snapshot only after complete config validation. An invalid
 /// reload refuses this request; it never falls back to the retained policy.
 fn load_policy_config(p: &Paths, st: &Ctx) -> Result<store::Config> {
@@ -1711,6 +1738,8 @@ fn handle_as_scoped(p: &Paths, st: &Ctx, peer: agent::Peer, req: Req, http_port:
         Req::StatusSelftest => Some("daemon-status-selftest"),
         Req::Grant { .. } | Req::GrantLease { .. } => Some("daemon-grant"),
         Req::YoloStart { .. } => Some("daemon-yolo-start"),
+        Req::AccessRequest { .. } => Some("daemon-access-request"),
+        Req::AccessRequestDecide { .. } => Some("daemon-access-request-decide"),
         Req::HumanUnlock { .. } => Some("daemon-human-unlock"),
         Req::Use { .. } => Some("daemon-use"),
         Req::AwsOpen { .. } => Some("daemon-aws-open"),
@@ -1719,11 +1748,14 @@ fn handle_as_scoped(p: &Paths, st: &Ctx, peer: agent::Peer, req: Req, http_port:
         Req::SsoRegister { .. } => Some("daemon-sso-register"),
         Req::SsoImport { .. } => Some("daemon-sso-import"),
         Req::SsoDiscover { .. } | Req::SsoImportPreview { .. } => Some("daemon-sso-discover"),
+        // `AccessRequestList` and `AccessRequestStatus` have no row on purpose: the app and
+        // `--wait` poll them every 2 seconds, and a row each time would flood the audit log.
         _ => None,
     };
     let containment = match &req {
         Req::Revoke { .. } | Req::EndTemporaryAccess { .. } => Some("daemon-revoke"),
         Req::YoloEnd { .. } => Some("daemon-yolo-end"),
+        Req::AccessRequestCancel { .. } => Some("daemon-access-request-cancel"),
         Req::AwsClose { .. } => Some("daemon-aws-close"),
         Req::SsoForget { .. } => Some("daemon-sso-forget"),
         Req::SsoLogout { .. } => Some("daemon-sso-logout"),
@@ -1738,7 +1770,9 @@ fn handle_as_scoped(p: &Paths, st: &Ctx, peer: agent::Peer, req: Req, http_port:
         Req::YoloStart { path, .. } | Req::YoloEnd { path, .. } => vec![path.clone()],
         Req::ChangePolicy { patterns, .. } | Req::Delete { patterns } | Req::EndTemporaryAccess { patterns } => patterns.clone(),
         Req::Grant { leases } => leases.iter().map(|l| l.name.clone()).collect(),
-        Req::Unlock { names, .. } | Req::Use { names, .. } | Req::HumanUnlock { names } | Req::GrantLease { names, .. } => names.clone(),
+        Req::Unlock { names, .. } | Req::Use { names, .. } | Req::HumanUnlock { names } | Req::GrantLease { names, .. } | Req::AccessRequest { names, .. } => names.clone(),
+        // Lock, copy, drop: no I/O under it.
+        Req::AccessRequestDecide { id, .. } | Req::AccessRequestCancel { id } => st.lock().unwrap().requests.get(id).map(|r| r.names.clone()).unwrap_or_default(),
         Req::AwsOpen { profile, .. } => vec![profile.clone()],
         Req::SsoOpen { name, .. } => vec![name.clone()],
         Req::SsoRegister { profiles } | Req::SsoSet { profiles, .. } => profiles.iter().map(|r| r.name.clone()).collect(),
@@ -2322,7 +2356,7 @@ fn redeem_launch(session: &mut BoundSession<'_>, frame: &[u8], deadline: Instant
             g.pending_launches.check_redeeming(&session.id, taken.owner, taken.created_at, taken.expires_at, session._shim, now())?;
             if g.lease_revision != launch.lease_revision || now() < taken.created_at || now() >= taken.expires_at
                 || Instant::now() >= deadline
-                || launch_authorizations(&g, &peer, &files, &launch.binding, cwd.as_deref(), &launch.scopes, &cfg)? != launch.decisions {
+                || launch_authorizations(&g, &peer, &files, &launch.binding, cwd.as_deref(), &launch.scopes, &cfg, launch.aws.as_deref())? != launch.decisions {
                 bail!("launch refused");
             }
         }
@@ -2385,7 +2419,7 @@ fn redeem_launch(session: &mut BoundSession<'_>, frame: &[u8], deadline: Instant
             || g.lease_revision != launch.lease_revision { bail!("launch refused"); }
         // Recompute from live policy and lease authority, never trust the kind
         // stored by Prepare. No changes, including stronger authority, are accepted.
-        let decisions = launch_authorizations(&g, &peer, &files, &launch.binding, cwd.as_deref(), &launch.scopes, &cfg)?;
+        let decisions = launch_authorizations(&g, &peer, &files, &launch.binding, cwd.as_deref(), &launch.scopes, &cfg, launch.aws.as_deref())?;
         if decisions != launch.decisions { bail!("launch refused"); }
         let mut deks = fresh_deks;
         // The same deterministic choice as launch_authorizations, so the lease that
@@ -2681,13 +2715,14 @@ fn launch_lease<'a>(
 /// In-memory authorization only. Files, canonical cwd and target snapshots must be
 /// loaded outside State. An invalid explicit lease falls back to stored policy,
 /// just like legacy Use + Unlock(run); it cannot elevate a human caller.
+#[allow(clippy::too_many_arguments)]
 fn launch_authorizations(
     g: &State, peer: &agent::Peer, files: &[store::SecretFile],
     binding: &crate::launch::LaunchBinding, cwd: Option<&str>,
-    scopes: &LeaseScopes, cfg: &store::Config,
+    scopes: &LeaseScopes, cfg: &store::Config, aws: Option<&str>,
 ) -> Result<std::collections::BTreeMap<String, crate::RunAuthorization>> {
     use crate::RunAuthorization::*;
-    files.iter().map(|file| {
+    let decisions = files.iter().map(|file| {
         let lease = peer.caller.is_agent() && !file.is_public()
             && launch_lease(g, peer, file, binding, cwd, scopes).is_some();
         let cached = crate::human_cache_eligible(&peer.caller, cfg, file)
@@ -2698,7 +2733,17 @@ fn launch_authorizations(
         if decision == Deny && crate::ssh_without_human(&peer.caller) { bail!(crate::SSH_HUMAN_REFUSAL); }
         if decision == Deny || (decision == NeedsFreshAuth && peer.caller.is_agent()) { bail!("launch refused"); }
         Ok((file.name.clone(), decision))
-    }).collect()
+    }).collect::<Result<std::collections::BTreeMap<_, _>>>()?;
+    // An "Only me" AWS SSO profile: an agent needs a per-key lease for this profile (an approved
+    // request or `lease grant`). The level is what a human registered, read live under this lock.
+    // A YOLO folder access or the stored file policy never opens it.
+    if peer.caller.is_agent() && let Some(name) = aws && let Some(reg) = g.sso_profiles.get(name) && !reg.agent_allowed {
+        let leased = reg.tier == store::Tier::Bio
+            && decisions.get(name) == Some(&Lease)
+            && files.iter().find(|f| f.name == name).is_some_and(|file| matches!(launch_lease(g, peer, file, binding, cwd, scopes), Some((_, None))));
+        if !leased { bail!("launch refused"); }
+    }
+    Ok(decisions)
 }
 
 /// Snapshot registration authority without prompt, decrypt or network. Validation
@@ -2711,7 +2756,9 @@ fn launch_sso(st: &Mutex<State>, name: Option<&String>, peer: &agent::Peer) -> R
     };
     if let Some((reg, _)) = &snapshot {
         validate_sso_registration(reg)?;
-        if peer.caller.is_agent() && !reg.agent_allowed { bail!("launch refused"); }
+        // An "Only me + Touch ID" profile is decided in `launch_authorizations` (an agent needs a per-key lease);
+        // the retired Open-tier "Only me" form has no key binding, so an agent never gets it.
+        if peer.caller.is_agent() && !reg.agent_allowed && reg.tier != store::Tier::Bio { bail!("launch refused"); }
         // An Only-me Open profile is approved by a Touch ID prompt nobody local would answer.
         if reg.tier == store::Tier::Open && !reg.agent_allowed && crate::ssh_without_human(&peer.caller) { bail!(crate::SSH_HUMAN_REFUSAL); }
     }
@@ -2853,7 +2900,7 @@ fn prepare_launch(p: &Paths, st: &Mutex<State>, peer: &agent::Peer, refs: Vec<St
     let have_cache = !st.lock().unwrap().human.is_empty();
     if files.iter().any(|f| crate::human_cache_eligible(&peer.caller, &cfg, f))
         && have_cache && !check_human_cache_screen(p, st) { bail!("launch refused"); }
-    let decisions = launch_authorizations(&st.lock().unwrap(), peer, &files, &binding, peer_cwd.as_deref(), &scopes, &cfg)?;
+    let decisions = launch_authorizations(&st.lock().unwrap(), peer, &files, &binding, peer_cwd.as_deref(), &scopes, &cfg, aws.as_deref())?;
     // Before any prompt, lease use or redeem: a launch that can't be exec'd must not cost either.
     // After authorization on purpose: the error states sizes, which an unauthorized caller must not probe.
     check_launch_size(&files, &env, aws.as_deref(), &binding, ambient_bytes, exec_arg_max())?;
@@ -2867,7 +2914,7 @@ fn prepare_launch(p: &Paths, st: &Mutex<State>, peer: &agent::Peer, refs: Vec<St
     crate::audit::run(p, "launch-prepare", &refs, &peer.caller, detail, || {
         let mut g = st.lock().unwrap();
         if g.lease_revision != revision { bail!("launch refused"); }
-        if launch_authorizations(&g, peer, &files, &binding, peer_cwd.as_deref(), &scopes, &cfg)? != decisions { bail!("launch refused"); }
+        if launch_authorizations(&g, peer, &files, &binding, peer_cwd.as_deref(), &scopes, &cfg, aws.as_deref())? != decisions { bail!("launch refused"); }
         let launch = crate::launch::PendingLaunch { allow_hosts, jail_requested: jail, binding, owner_exe, refs: refs.clone(), env, aws, sso_binding, sso_use, lease_revision: revision, scopes, caller: peer.caller.clone(), decisions, no_redact };
         check_launch_sso(&g, &launch)?;
         let (id, expires_at) = g.pending_launches.insert(id, owner, launch, now())?;
@@ -3227,6 +3274,482 @@ fn end_temporary(p: &Paths, st: &Ctx, patterns: Vec<String>, grantee: Option<Gra
     Ok(json!({"revoked": hit}))
 }
 
+// ---------------------------------------------------------------- access requests
+
+/// A filed request waits this long for a decision.
+const ACCESS_REQUEST_TTL_SECS: u64 = 10 * 60;
+/// Most secrets one request may name.
+const ACCESS_REQUEST_MAX_NAMES: usize = 32;
+/// Most command limits one request may carry. They are hashed at filing, so the cap comes first.
+const ACCESS_REQUEST_MAX_CMDS: usize = 8;
+/// Requests one agent session may file within ACCESS_REQUEST_FILED_WINDOW_SECS (replacements count).
+const ACCESS_REQUEST_MAX_FILED_PER_SESSION: usize = 12;
+/// Requests all sessions together may file within the window.
+const ACCESS_REQUEST_MAX_FILED: usize = 48;
+const ACCESS_REQUEST_FILED_WINDOW_SECS: u64 = 10 * 60;
+/// Open (pending or being decided) requests per agent session.
+const ACCESS_REQUEST_MAX_PER_SESSION: usize = 4;
+/// Open requests in total.
+const ACCESS_REQUEST_MAX_OPEN: usize = 16;
+/// A finished request stays readable by its requester this long.
+const ACCESS_REQUEST_KEEP_SECS: u64 = 10 * 60;
+/// Open and finished requests together.
+const ACCESS_REQUEST_MAX_STORED: usize = 64;
+/// A request being decided that never reports back is dropped after this long.
+const ACCESS_REQUEST_DECIDING_SECS: u64 = 15 * 60;
+
+/// The phase machine is the single-use guard. The only moves are: Pending -> Deciding (approve
+/// started), Pending -> Denied, Pending -> Expired, Deciding -> Approved, Deciding -> Failed.
+/// A pending request can also be removed (cancel, replaced). Nothing returns to Pending.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RequestPhase { Pending, Deciding, Approved, Denied, Failed, Expired }
+
+impl RequestPhase {
+    /// Pending or being decided.
+    fn open(self) -> bool { matches!(self, Self::Pending | Self::Deciding) }
+    /// The wire word. A request being decided still reads as pending.
+    fn label(self) -> &'static str {
+        match self { Self::Pending | Self::Deciding => "pending", Self::Approved => "approved", Self::Denied => "denied", Self::Failed => "failed", Self::Expired => "expired" }
+    }
+}
+
+/// One agent's request for temporary access. RAM only; everything the human sees comes from
+/// the kernel peer and the vault files at filing time, never from request text.
+struct AccessRequest {
+    /// The requesting session, from the kernel peer.
+    root: (i32, u64),
+    /// Kernel-derived at filing, shown to the human.
+    requester: agent::Caller,
+    /// Requested order, no duplicates.
+    names: Vec<String>,
+    /// Snapshot at filing (same order as `names`); emptied when the request is finished.
+    files: Vec<store::SecretFile>,
+    hours: f64,
+    /// Canonical folder, pinned commands.
+    scope: Scope,
+    created: u64,
+    expires: u64,
+    phase: RequestPhase,
+    /// When the phase last changed.
+    changed: u64,
+}
+
+fn request_grantee_label(kind: Option<&str>, root: (i32, u64)) -> String {
+    match kind {
+        Some(kind) => format!("{kind} session pid:{}@{}", root.0, root.1),
+        None => Grantee::Session(format!("pid:{}@{}", root.0, root.1)).label(),
+    }
+}
+
+impl AccessRequest {
+    fn grantee(&self) -> Grantee { Grantee::Session(format!("pid:{}@{}", self.root.0, self.root.1)) }
+    /// The text the Touch ID prompt shows for the grantee.
+    fn grantee_label(&self) -> String { request_grantee_label(self.requester.kind.as_deref(), self.root) }
+    /// Names text for a list that does not fit the prompt field.
+    fn summary(&self, id: &str) -> String { format!("{} secrets (request {id})", self.names.len()) }
+    /// The names text the Touch ID prompt shows.
+    fn prompt(&self, id: &str) -> String {
+        let summary = self.summary(id);
+        approval_names_or(&self.names, Some(&summary)).unwrap_or(summary)
+    }
+    fn finish(&mut self, phase: RequestPhase, t: u64) {
+        self.phase = phase;
+        self.changed = t;
+        self.files = vec![];
+    }
+}
+
+/// Process-derived text for a human to read: the character rule of Touch ID prompt fields
+/// (no control or bidi characters), bounded, without their 120-character cut.
+fn display_text(value: &str, max: usize) -> String {
+    let mut buf = [0u8; 4];
+    value.chars().filter(|c| !crate::platform::helper::prompt_param(c.encode_utf8(&mut buf)).is_empty()).take(max).collect()
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct AccessRequestSecret { pub name: String, pub tier: store::Tier, pub agent_allowed: bool }
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct AccessRequester {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    pub pid: i32,
+    /// "pid:N@START"
+    pub session: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub chain: Vec<String>,
+}
+
+/// A pending request as the human sees it. The daemon fills every field.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct AccessRequestView {
+    pub id: String,
+    pub state: String,
+    pub created: u64,
+    pub expires: u64,
+    pub remaining: u64,
+    pub secrets: Vec<AccessRequestSecret>,
+    pub requester: AccessRequester,
+    pub grantee: Grantee,
+    /// The text the Touch ID prompt shows for the grantee.
+    pub grantee_label: String,
+    pub hours: f64,
+    pub scope: Scope,
+    /// `scope.label()`
+    pub scope_label: String,
+    /// The names text the Touch ID prompt will show.
+    pub prompt: String,
+}
+
+impl AccessRequest {
+    fn view(&self, id: &str, t: u64) -> AccessRequestView {
+        AccessRequestView {
+            id: id.to_string(), state: self.phase.label().into(), created: self.created, expires: self.expires,
+            remaining: self.expires.saturating_sub(t),
+            secrets: self.files.iter().map(|f| AccessRequestSecret { name: f.name.clone(), tier: f.tier, agent_allowed: f.agent_allowed }).collect(),
+            requester: AccessRequester {
+                kind: self.requester.kind.as_deref().map(|k| display_text(k, 64)),
+                pid: self.root.0,
+                session: format!("pid:{}@{}", self.root.0, self.root.1),
+                cwd: self.requester.cwd.as_deref().map(|c| display_text(c, 512)),
+                chain: self.requester.chain.iter().take(12).map(|c| display_text(c, 64)).collect(),
+            },
+            grantee: self.grantee(), grantee_label: self.grantee_label(), hours: self.hours,
+            scope: self.scope.clone(), scope_label: self.scope.label(), prompt: self.prompt(id),
+        }
+    }
+}
+
+/// Pure, under the lock, no I/O: expire and forget. Returns (id, names) of each request that
+/// expired now, so the caller can log it after the lock is dropped.
+fn sweep_requests(g: &mut State, t: u64) -> Vec<(String, Vec<String>)> {
+    let mut expired = vec![];
+    for (id, r) in g.requests.iter_mut() {
+        if r.phase == RequestPhase::Pending && r.expires <= t {
+            r.finish(RequestPhase::Expired, t);
+            expired.push((id.clone(), r.names.clone()));
+        }
+    }
+    g.requests.retain(|_, r| match r.phase {
+        RequestPhase::Pending => true,
+        // A decision that never came back.
+        RequestPhase::Deciding => r.changed + ACCESS_REQUEST_DECIDING_SECS > t,
+        _ => r.changed + ACCESS_REQUEST_KEEP_SECS > t,
+    });
+    expired
+}
+
+fn log_request_expiries(p: &Paths, expired: Vec<(String, Vec<String>)>) {
+    for (id, names) in expired { log_event(p, "access-request-expired", &names, json!({"id": id})); }
+}
+
+/// Reaper step: a pending request of a session that ended can never be used, so it expires now.
+/// The process probe runs outside the lock.
+fn expire_requests(p: &Paths, st: &Mutex<State>, t: u64) {
+    let pending: Vec<(String, (i32, u64))> = {
+        let g = st.lock().unwrap();
+        g.requests.iter().filter(|(_, r)| r.phase == RequestPhase::Pending).map(|(id, r)| (id.clone(), r.root)).collect()
+    };
+    let gone: Vec<String> = pending.into_iter().filter(|(_, root)| agent::proc_start(root.0) != Some(root.1)).map(|(id, _)| id).collect();
+    let expired = {
+        let mut g = st.lock().unwrap();
+        let mut expired = vec![];
+        for id in &gone {
+            if let Some(r) = g.requests.get_mut(id) && r.phase == RequestPhase::Pending {
+                r.finish(RequestPhase::Expired, t);
+                expired.push((id.clone(), r.names.clone()));
+            }
+        }
+        expired.extend(sweep_requests(&mut g, t));
+        expired
+    };
+    log_request_expiries(p, expired);
+}
+
+/// The request of the calling session. A missing id and another session's id give the same error.
+fn own_request<'a>(g: &'a State, peer: &agent::Peer, id: &str) -> Result<&'a AccessRequest> {
+    g.requests.get(id).filter(|r| peer.caller.is_agent() && peer.descends_from(r.root)).ok_or_else(|| anyhow!("no such access request"))
+}
+
+/// Store a new pending request under the lock (the caller swept first): replace the same
+/// pending request of this session, apply the caps, make room. Nothing changes on a refusal
+/// (old filing times are dropped first). A session and all sessions together may only file so many
+/// requests per window, so a fast cancel and re-file loop cannot flood the app or the audit log.
+/// Returns the new id and the id it replaced.
+fn insert_request(g: &mut State, request: AccessRequest) -> Result<(String, Option<String>)> {
+    let t = request.created;
+    g.request_filings.retain(|(_, at)| at + ACCESS_REQUEST_FILED_WINDOW_SECS > t);
+    if g.request_filings.iter().filter(|(root, _)| *root == request.root).count() >= ACCESS_REQUEST_MAX_FILED_PER_SESSION {
+        bail!("this session filed too many access requests; wait a few minutes");
+    }
+    if g.request_filings.len() >= ACCESS_REQUEST_MAX_FILED { bail!("too many access requests were filed; try again later"); }
+    let key = |names: &[String]| { let mut k = names.to_vec(); k.sort(); k };
+    let want = key(&request.names);
+    let same = g.requests.iter().find(|(_, r)| r.phase.open() && r.root == request.root && key(&r.names) == want).map(|(id, r)| (id.clone(), r.phase));
+    if let Some((_, RequestPhase::Deciding)) = same { bail!("a request for these secrets is being decided"); }
+    let replaced = same.map(|(id, _)| id);
+    if g.requests.iter().filter(|(id, r)| r.phase.open() && r.root == request.root && Some(*id) != replaced.as_ref()).count() >= ACCESS_REQUEST_MAX_PER_SESSION {
+        bail!("this session already has {ACCESS_REQUEST_MAX_PER_SESSION} open access requests; cancel one or wait");
+    }
+    if g.requests.iter().filter(|(id, r)| r.phase.open() && Some(*id) != replaced.as_ref()).count() >= ACCESS_REQUEST_MAX_OPEN {
+        bail!("too many open access requests; try again later");
+    }
+    if let Some(old) = &replaced { g.requests.remove(old); }
+    // Make room: the oldest finished requests go first.
+    while g.requests.len() >= ACCESS_REQUEST_MAX_STORED {
+        let Some(oldest) = g.requests.iter().filter(|(_, r)| !r.phase.open()).min_by_key(|(id, r)| (r.changed, (*id).clone())).map(|(id, _)| id.clone()) else { break };
+        g.requests.remove(&oldest);
+    }
+    let id = loop {
+        let mut raw = [0u8; 6];
+        { use rand::RngCore; rand::rngs::OsRng.fill_bytes(&mut raw); }
+        let id: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+        if !g.requests.contains_key(&id) { break id; }
+    };
+    g.request_filings.push((request.root, t));
+    g.requests.insert(id.clone(), request);
+    Ok((id, replaced))
+}
+
+const NO_SESSION: &str = "this agent has no session identity (it was detected from its environment only), so it cannot file an access request; ask the user for `karambit lease grant`";
+
+/// Agent: ask the human for temporary access to exact secret names. Every refusal happens
+/// before anything is stored. The grantee is the caller's own kernel session.
+fn access_request_file(p: &Paths, st: &Mutex<State>, peer: &agent::Peer, names: Vec<String>, hours: f64, scope: Scope) -> Result<Value> {
+    if !peer.caller.is_agent() { bail!("access requests are filed by agents; to give an agent temporary access use `karambit lease grant` or the Karambit app"); }
+    if peer.caller.remote { bail!("access requests are refused over SSH"); }
+    let session = peer.caller.session.clone().ok_or_else(|| anyhow!(NO_SESSION))?;
+    let root = peer.ancestors.iter().copied().find(|&(pid, start)| format!("pid:{pid}@{start}") == session).ok_or_else(|| anyhow!(NO_SESSION))?;
+    if agent::proc_start(root.0) != Some(root.1) { bail!("the agent session is not running"); }
+    let mut seen = std::collections::HashSet::new();
+    let names: Vec<String> = names.into_iter().filter(|n| seen.insert(n.clone())).collect();
+    if names.is_empty() { bail!("name at least one secret"); }
+    if names.len() > ACCESS_REQUEST_MAX_NAMES { bail!("too many secrets in one request (at most {ACCESS_REQUEST_MAX_NAMES})"); }
+    for name in &names { store::validate_name(name)?; store::require_generic_name(name)?; }
+    if !(hours > 0.0 && hours <= crate::lease::MAX_HOURS) { bail!("invalid lease hours"); }
+    if scope.cmds.len() > ACCESS_REQUEST_MAX_CMDS { bail!("too many commands in one request (at most {ACCESS_REQUEST_MAX_CMDS})"); }
+    let scope = canonical_scope(scope)?;
+    if scope.cwd.as_deref().is_some_and(|c| display_text(c, usize::MAX) != c) { bail!("invalid scope directory"); }
+    // The prompt shows a script pair's interpreter by file name only, but the CLI and the app print full paths.
+    let shown = |s: &str| display_text(s, usize::MAX) == s;
+    let paths_ok = scope.cmds.iter().all(|c| match c { CommandBinding::Script { path, script, .. } => shown(path) && shown(script), c => shown(c.path()) });
+    if !paths_ok { bail!("invalid command path"); }
+    // The grantee and the limits are approved on screen, and the helper cuts each field at 120 characters.
+    let (grantee_label, scope_label) = (request_grantee_label(peer.caller.kind.as_deref(), root), scope.label());
+    if [&grantee_label, &scope_label].iter().any(|f| crate::platform::helper::prompt_param(f) != **f) {
+        bail!("request limits too long for one prompt; ask for fewer scripts or commands");
+    }
+    let files = names.iter().map(|name| store::load_secret(p, name)).collect::<Result<Vec<_>>>()?;
+    // The approval list holds only rows that need a human.
+    let mut refusals = vec![];
+    let public: Vec<&str> = files.iter().filter(|f| f.is_public()).map(|f| f.name.as_str()).collect();
+    if !public.is_empty() { refusals.push(format!("{}: public, no request is needed", public.join(", "))); }
+    let agents: Vec<&str> = files.iter().filter(|f| !f.is_public() && f.tier == store::Tier::Open && f.agent_allowed).map(|f| f.name.as_str()).collect();
+    if !agents.is_empty() { refusals.push(format!("{}: no approval is needed (Agents level); use them with `karambit run`", agents.join(", "))); }
+    if !refusals.is_empty() { bail!("{}", refusals.join("; ")); }
+    let t = now();
+    let requester = agent::Caller { session_label: None, model: None, ..peer.caller.clone() };
+    let request = AccessRequest { root, requester, names: names.clone(), files, hours, scope, created: t, expires: t + ACCESS_REQUEST_TTL_SECS, phase: RequestPhase::Pending, changed: t };
+    let (expired, stored) = {
+        let mut g = st.lock().unwrap();
+        let expired = sweep_requests(&mut g, t);
+        (expired, insert_request(&mut g, request))
+    };
+    log_request_expiries(p, expired);
+    let (id, replaced) = stored?;
+    Ok(json!({"id": id, "state": "pending", "expires": t + ACCESS_REQUEST_TTL_SECS, "remaining": ACCESS_REQUEST_TTL_SECS, "names": names, "hours": hours, "scope_label": scope_label, "replaced": replaced}))
+}
+
+/// The requesting session only.
+fn access_request_status(p: &Paths, st: &Mutex<State>, peer: &agent::Peer, id: &str) -> Result<Value> {
+    let t = now();
+    let (expired, result) = {
+        let mut g = st.lock().unwrap();
+        let expired = sweep_requests(&mut g, t);
+        let result = own_request(&g, peer, id).map(|r| json!({"id": id, "state": r.phase.label(), "expires": r.expires,
+            "remaining": if r.phase.open() { r.expires.saturating_sub(t) } else { 0 }, "names": r.names, "hours": r.hours, "scope_label": r.scope.label()}));
+        (expired, result)
+    };
+    log_request_expiries(p, expired);
+    result
+}
+
+/// The requesting session only: withdraw a pending request.
+fn access_request_cancel(p: &Paths, st: &Mutex<State>, peer: &agent::Peer, id: &str) -> Result<Value> {
+    let (expired, result) = {
+        let mut g = st.lock().unwrap();
+        let expired = sweep_requests(&mut g, now());
+        let result = match own_request(&g, peer, id).map(|r| r.phase) {
+            Ok(RequestPhase::Pending) => Ok(g.requests.remove(id).map(|r| r.names).unwrap_or_default()),
+            Ok(RequestPhase::Deciding) => Err(anyhow!("the request is being decided")),
+            Ok(_) => Err(anyhow!("no such access request")),
+            Err(e) => Err(e),
+        };
+        (expired, result)
+    };
+    log_request_expiries(p, expired);
+    let names = result?;
+    log_event(p, "access-request-canceled", &names, json!({"id": id}));
+    Ok(json!({"id": id, "state": "canceled"}))
+}
+
+/// Human only (the fence ran): pending requests, with levels and requester read by the daemon.
+fn access_request_list(p: &Paths, st: &Mutex<State>) -> Result<Value> {
+    let t = now();
+    let (expired, mut views) = {
+        let mut g = st.lock().unwrap();
+        let expired = sweep_requests(&mut g, t);
+        let views: Vec<AccessRequestView> = g.requests.iter().filter(|(_, r)| r.phase == RequestPhase::Pending).map(|(id, r)| r.view(id, t)).collect();
+        (expired, views)
+    };
+    log_request_expiries(p, expired);
+    views.sort_by(|a, b| (a.created, &a.id).cmp(&(b.created, &b.id)));
+    Ok(json!({"requests": views}))
+}
+
+/// What an approval needs once the lock is dropped.
+struct Approval { requester: agent::Caller, names: Vec<String>, hours: f64, scope: Scope, files: Vec<store::SecretFile>, grantee: Grantee, label: String, summary: String }
+
+enum Decision { Denied(Vec<String>), Approve(Box<Approval>) }
+
+/// Human only (the fence ran): approve (one Touch ID through `grant_leases`) or deny.
+/// A request is decided once: the phase leaves Pending under the lock, before any prompt.
+fn access_request_decide(p: &Paths, st: &Mutex<State>, peer: &agent::Peer, id: &str, approve: bool) -> Result<Value> {
+    let t = now();
+    let (expired, decision) = {
+        let mut g = st.lock().unwrap();
+        let expired = sweep_requests(&mut g, t);
+        let decision = match g.requests.get_mut(id) {
+            Some(r) if r.phase == RequestPhase::Pending && approve => {
+                r.phase = RequestPhase::Deciding;
+                r.changed = t;
+                // The files move out: the snapshot is spent by this one approval.
+                Ok(Decision::Approve(Box::new(Approval {
+                    requester: r.requester.clone(), names: r.names.clone(), hours: r.hours, scope: r.scope.clone(),
+                    files: std::mem::take(&mut r.files), grantee: r.grantee(), label: r.grantee_label(), summary: r.summary(id),
+                })))
+            }
+            Some(r) if r.phase == RequestPhase::Pending => {
+                r.finish(RequestPhase::Denied, t);
+                Ok(Decision::Denied(r.names.clone()))
+            }
+            _ => Err(anyhow!("no pending access request with that id")),
+        };
+        (expired, decision)
+    };
+    log_request_expiries(p, expired);
+    let a = match decision? {
+        Decision::Denied(names) => {
+            log_event(p, "access-request-denied", &names, json!({"id": id}));
+            return Ok(json!({"id": id, "state": "denied"}));
+        }
+        Decision::Approve(a) => *a,
+    };
+    // Whatever happens next, the request must leave Deciding below: no `?` before that.
+    let result = check_agent_access(p, st, &a.requester).and_then(|()| {
+        let context = GrantContext { expect: Some((a.files, a.scope.clone())), summary: Some(a.summary), grantee_label: Some(a.label) };
+        grant_leases(p, st, peer, a.names.clone(), a.grantee.clone(), a.hours, a.scope.clone(), context)
+    });
+    {
+        let mut g = st.lock().unwrap();
+        // A block may have cleared the request meanwhile.
+        if let Some(r) = g.requests.get_mut(id) && r.phase == RequestPhase::Deciding {
+            r.finish(if result.is_ok() { RequestPhase::Approved } else { RequestPhase::Failed }, now());
+        }
+    }
+    let detail = json!({"id": id, "grantee": a.grantee, "hours": a.hours, "scope": a.scope});
+    log_event(p, if result.is_ok() { "access-request-approved" } else { "access-request-failed" }, &a.names, detail);
+    result.map(|leases| json!({"id": id, "state": "approved", "leases": leases}))
+}
+
+
+/// Extra inputs for a grant that comes from an approved access request.
+/// `GrantContext::default()` is a plain `lease grant`.
+#[derive(Default)]
+struct GrantContext {
+    /// Files and limits as the human saw them. Any difference refuses before the prompt.
+    expect: Option<(Vec<store::SecretFile>, Scope)>,
+    /// Daemon-built names text for a list that does not fit the prompt field. None = refuse such a list.
+    summary: Option<String>,
+    /// Prompt text for the grantee. None = `grantee.label()`.
+    grantee_label: Option<String>,
+}
+
+/// A lease scope as it is held: canonical folder, pinned commands. Shells and bare interpreters are refused.
+fn canonical_scope(mut scope: Scope) -> Result<Scope> {
+    if let Some(cwd) = &scope.cwd {
+        let canon = canon_dir(cwd);
+        if !Path::new(&canon).is_dir() { bail!("invalid scope directory"); }
+        scope.cwd = Some(canon);
+    }
+    if scope.max_uses == Some(0) { bail!("invalid lease scope"); }
+    scope.cmds = scope.cmds.iter().map(CommandBinding::pin).collect::<Result<_>>()?;
+    Ok(scope)
+}
+
+/// Grant per-key leases: one Touch ID for the batch, the unwrapped keys stay in daemon memory.
+/// Shared by `GrantLease` and approved access requests. State is never held across
+/// the prompt or file I/O; the lease revision and the files are rechecked after the prompt.
+#[allow(clippy::too_many_arguments)]
+fn grant_leases(p: &Paths, st: &Mutex<State>, peer: &agent::Peer, names: Vec<String>, grantee: Grantee, hours: f64, scope: Scope, context: GrantContext) -> Result<Vec<LeaseView>> {
+    let revision = st.lock().unwrap().lease_revision;
+    if !(hours > 0.0 && hours <= crate::lease::MAX_HOURS) { bail!("invalid lease hours"); }
+    let root = match &grantee {
+        Grantee::Human => bail!("human caches require HumanUnlock"),
+        Grantee::Session(s) => Some(crate::resolve_session_root(s)?),
+        Grantee::Kind(k) if k.is_empty() || !k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') => bail!("invalid agent kind"),
+        _ => None,
+    };
+    let scope = canonical_scope(scope)?;
+    if let Some((_, want)) = &context.expect && scope != *want {
+        bail!("a folder or command limit changed since the request; file a new request");
+    }
+    let cfg = store::load_config(p)?;
+    let files = names.iter().map(|name| store::load_secret(p, name)).collect::<Result<Vec<_>>>()?;
+    if let Some((want, _)) = &context.expect && files != *want {
+        bail!("a secret changed since the request; file a new request");
+    }
+    let files: Vec<_> = files.into_iter().filter(|f| !f.is_public()).collect();
+    if files.is_empty() { bail!("nothing to lease"); }
+    // Refuse a 9th grantee before the prompt (and again under the lock below).
+    {
+        let g = st.lock().unwrap();
+        if let Some(f) = files.iter().find(|f| !g.leases.has_room(&f.name, &grantee)) {
+            bail!("{} already has {} temporary accesses; end one first", f.name, crate::lease::MAX_PER_SECRET);
+        }
+    }
+    // Refuse before any prompt: names, grantee and scope are all approved on screen,
+    // and the helper cuts each field at 120 characters.
+    let (grantee_label, scope_label) = (context.grantee_label.clone().unwrap_or_else(|| grantee.label()), scope.label());
+    if [&grantee_label, &scope_label].iter().any(|f| crate::platform::helper::prompt_param(f) != **f) {
+        bail!("lease scope too long for one prompt; grant fewer scripts or commands");
+    }
+    // Public secrets are skipped above; the prompt names exactly what is leased.
+    let leased: Vec<String> = files.iter().map(|f| f.name.clone()).collect();
+    let reason = Prompt::Grant { names: approval_names_or(&leased, context.summary.as_deref())?, grantee: grantee_label, hours: hours.to_string(), scope: scope_label };
+    if !files.iter().any(|f| f.tier == store::Tier::Bio) { crate::platform::helper::auth(&reason)?; }
+    let v = crate::Karambit { paths: p.clone(), cfg, caller: peer.caller.clone(), run_cmd: None };
+    let deks = v.unwrap_deks_local(&files, &reason)?;
+    for (f, dek) in files.iter().zip(&deks) { crate::crypto::open(dek, f)?; }
+    let mut g = st.lock().unwrap();
+    check_lease_snapshot(p, &g, revision, &files)?;
+    if let Some(f) = files.iter().find(|f| !g.leases.has_room(&f.name, &grantee)) {
+        bail!("{} already has {} temporary accesses; end one first", f.name, crate::lease::MAX_PER_SECRET);
+    }
+    let mut out = vec![];
+    for (f, dek) in files.into_iter().zip(deks) {
+        let expires = now() + (hours * 3600.0).round() as u64;
+        let info = LeaseInfo { name: f.name.clone(), to_label: grantee.label(), to: grantee.clone(), granted: now(), expires,
+            remaining: expires.saturating_sub(now()), by: format!("peer pid:{}", peer.pid) };
+        out.push(LeaseView { info: info.clone(), scope: scope.clone(), uses: 0, yolo: false });
+        // Replaces only this grantee's lease; other agents keep theirs.
+        g.leases.put(Held { info, dek, root, scope: scope.clone(), uses: 0 })?;
+    }
+    Ok(out)
+}
+
 fn handle_effect(p: &Paths, st: &Ctx, peer: agent::Peer, req: Req, http_port: u16) -> Result<Value> {
     // Capability fence: the daemon's lookup is authoritative. The caller is the
     // kernel-derived Peer, never a wire claim. Nothing below runs for a fenced verb.
@@ -3234,7 +3757,7 @@ fn handle_effect(p: &Paths, st: &Ctx, peer: agent::Peer, req: Req, http_port: u1
         crate::fence::require_human(&peer.caller, verb, crate::fence::Layer::Daemon)?;
     }
     match &req {
-        Req::Unlock { names, .. } | Req::HumanUnlock { names } | Req::GrantLease { names, .. } | Req::Use { names, .. } => {
+        Req::Unlock { names, .. } | Req::HumanUnlock { names } | Req::GrantLease { names, .. } | Req::Use { names, .. } | Req::AccessRequest { names, .. } => {
             for name in names { store::require_generic_name(name)?; }
         }
         Req::Copy { name } => store::require_generic_name(name)?,
@@ -3269,6 +3792,7 @@ fn handle_effect(p: &Paths, st: &Ctx, peer: agent::Peer, req: Req, http_port: u1
                 // Conservative containment also burns unrelated outstanding grants.
                 g.lease_revision += 1;
                 g.leases.clear();
+                g.requests.clear();
                 for ((path, to), _) in std::mem::take(&mut g.yolos) {
                     log_event(p, "yolo-end", std::slice::from_ref(&path), json!({"folder": path, "grantee": to, "why": "agents blocked"}));
                 }
@@ -3581,62 +4105,14 @@ fn handle_effect(p: &Paths, st: &Ctx, peer: agent::Peer, req: Req, http_port: u1
             }
             Ok(json!({"deks": response, "anchor": anchor}))
         }
-        Req::GrantLease { names, grantee, hours, mut scope } => {
-            let revision = st.lock().unwrap().lease_revision;
-            if !(hours > 0.0 && hours <= crate::lease::MAX_HOURS) { bail!("invalid lease hours"); }
-            let root = match &grantee {
-                Grantee::Human => bail!("human caches require HumanUnlock"),
-                Grantee::Session(s) => Some(crate::resolve_session_root(s)?),
-                Grantee::Kind(k) if k.is_empty() || !k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') => bail!("invalid agent kind"),
-                _ => None,
-            };
-            if let Some(cwd) = &scope.cwd {
-                let canon = canon_dir(cwd);
-                if !Path::new(&canon).is_dir() { bail!("invalid scope directory"); }
-                scope.cwd = Some(canon);
-            }
-            if scope.max_uses == Some(0) { bail!("invalid lease scope"); }
-            scope.cmds = scope.cmds.iter().map(CommandBinding::pin).collect::<Result<_>>()?;
-            let cfg = store::load_config(p)?;
-            let files = names.iter().map(|name| store::load_secret(p, name)).collect::<Result<Vec<_>>>()?;
-            let files: Vec<_> = files.into_iter().filter(|f| !f.is_public()).collect();
-            if files.is_empty() { bail!("nothing to lease"); }
-            // Refuse a 9th grantee before the prompt (and again under the lock below).
-            {
-                let g = st.lock().unwrap();
-                if let Some(f) = files.iter().find(|f| !g.leases.has_room(&f.name, &grantee)) {
-                    bail!("{} already has {} temporary accesses; end one first", f.name, crate::lease::MAX_PER_SECRET);
-                }
-            }
-            // Refuse before any prompt: names, grantee and scope are all approved on screen,
-            // and the helper cuts each field at 120 characters.
-            let (grantee_label, scope_label) = (grantee.label(), scope.label());
-            if [&grantee_label, &scope_label].iter().any(|f| crate::platform::helper::prompt_param(f) != **f) {
-                bail!("lease scope too long for one prompt; grant fewer scripts or commands");
-            }
-            // Public secrets are skipped above; the prompt names exactly what is leased.
-            let leased: Vec<String> = files.iter().map(|f| f.name.clone()).collect();
-            let reason = Prompt::Grant { names: approval_names(&leased)?, grantee: grantee_label, hours: hours.to_string(), scope: scope_label };
-            if !files.iter().any(|f| f.tier == store::Tier::Bio) { crate::platform::helper::auth(&reason)?; }
-            let v = crate::Karambit { paths: p.clone(), cfg, caller: peer.caller.clone(), run_cmd: None };
-            let deks = v.unwrap_deks_local(&files, &reason)?;
-            for (f, dek) in files.iter().zip(&deks) { crate::crypto::open(dek, f)?; }
-            let mut g = st.lock().unwrap();
-            check_lease_snapshot(p, &g, revision, &files)?;
-            if let Some(f) = files.iter().find(|f| !g.leases.has_room(&f.name, &grantee)) {
-                bail!("{} already has {} temporary accesses; end one first", f.name, crate::lease::MAX_PER_SECRET);
-            }
-            let mut out = vec![];
-            for (f, dek) in files.into_iter().zip(deks) {
-                let expires = now() + (hours * 3600.0).round() as u64;
-                let info = LeaseInfo { name: f.name.clone(), to_label: grantee.label(), to: grantee.clone(), granted: now(), expires,
-                    remaining: expires.saturating_sub(now()), by: format!("peer pid:{}", peer.pid) };
-                out.push(LeaseView { info: info.clone(), scope: scope.clone(), uses: 0, yolo: false });
-                // Replaces only this grantee's lease; other agents keep theirs.
-                g.leases.put(Held { info, dek, root, scope: scope.clone(), uses: 0 })?;
-            }
-            Ok(json!({"leases": out}))
+        Req::GrantLease { names, grantee, hours, scope } => {
+            Ok(json!({"leases": grant_leases(p, st, &peer, names, grantee, hours, scope, GrantContext::default())?}))
         }
+        Req::AccessRequest { names, hours, scope } => access_request_file(p, st, &peer, names, hours, scope),
+        Req::AccessRequestStatus { id } => access_request_status(p, st, &peer, &id),
+        Req::AccessRequestCancel { id } => access_request_cancel(p, st, &peer, &id),
+        Req::AccessRequestList => access_request_list(p, st),
+        Req::AccessRequestDecide { id, approve } => access_request_decide(p, st, &peer, &id, approve),
         Req::Use { names, cmd } => {
             for name in &names {
                 crate::policy::enforce_args(p, &peer.caller, crate::policy::Action::Run, crate::policy::Subject::Secret(name.clone()), &json!({"names":names,"cmd":cmd,"pid":peer.pid}))?;
@@ -5499,7 +5975,7 @@ mod lease_proof_tests {
     use crate::{audit, helper, crypto, Karambit};
     use std::{cell::Cell, rc::Rc};
 
-    fn software_ecdh(calls: Rc<Cell<usize>>) {
+    pub(super) fn software_ecdh(calls: Rc<Cell<usize>>) {
         helper::ECDH_HOOK.with(|h| *h.borrow_mut() = Some(Box::new(move |reqs| {
             calls.set(calls.get() + 1);
             let sk = p256::SecretKey::from_slice(&[7; 32]).unwrap();
@@ -5618,7 +6094,7 @@ mod lease_proof_tests {
     }
 
     /// Vault with software keys and one Bio + one Open secret per given name.
-    fn grant_fixture(label: &str, names: &[String]) -> (Paths, Ctx) {
+    pub(super) fn grant_fixture(label: &str, names: &[String]) -> (Paths, Ctx) {
         use p256::elliptic_curve::sec1::ToEncodedPoint;
         let p = Paths { root: std::env::temp_dir().join(format!("karambit-{label}-{}", std::process::id())) };
         let _ = std::fs::remove_dir_all(&p.root);
@@ -5721,7 +6197,7 @@ mod lease_proof_tests {
 
     // ---- several temporary accesses per secret (one per grantee) ----
 
-    fn grantee_lease(name: &str, to: Grantee, secs: u64, scope: Scope) -> Held {
+    pub(super) fn grantee_lease(name: &str, to: Grantee, secs: u64, scope: Scope) -> Held {
         Held {
             info: LeaseInfo { name: name.into(), to_label: to.label(), to, granted: now(), expires: now() + secs, remaining: secs, by: "synthetic".into() },
             dek: crypto::new_dek(), root: None, scope, uses: 0,
@@ -6315,6 +6791,500 @@ mod lease_proof_tests {
         let line = log.lines().find(|l| l.contains("lease-expired")).expect("expiry audited");
         assert!(line.contains("pi agents") && !line.contains("claude"), "{line}");
         std::fs::remove_dir_all(&p.root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod access_request_tests {
+    use super::*;
+    use super::lease_proof_tests::{grant_fixture, grantee_lease, software_ecdh};
+    use crate::{audit, crypto, fence, helper, Karambit};
+    use std::{cell::Cell, rc::Rc};
+
+    /// A detected agent whose session root is `root` (the peer is the root itself).
+    fn session_peer(kind: &str, root: (i32, u64)) -> agent::Peer {
+        agent::Peer { pid: root.0, ancestors: vec![root],
+            caller: agent::Caller { agent: Some("synthetic".into()), kind: Some(kind.into()), pid: Some(root.0),
+                session: Some(format!("pid:{}@{}", root.0, root.1)), cwd: Some("~/synthetic".into()), chain: vec!["zsh".into(), kind.into()], ..Default::default() },
+            ..Default::default() }
+    }
+    fn me() -> (i32, u64) { let pid = std::process::id() as i32; (pid, agent::proc_start(pid).unwrap()) }
+    fn human() -> agent::Peer { agent::Peer { pid: std::process::id() as i32, ..Default::default() } }
+
+    /// A second live process to act as another agent session; ended on drop at the latest.
+    struct Sleeper { child: std::process::Child, root: (i32, u64) }
+    impl Sleeper {
+        fn new() -> Self {
+            let child = std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap();
+            let pid = child.id() as i32;
+            Self { root: (pid, agent::proc_start(pid).unwrap()), child }
+        }
+        fn end(&mut self) { let _ = self.child.kill(); let _ = self.child.wait(); }
+    }
+    impl Drop for Sleeper { fn drop(&mut self) { self.end(); } }
+
+    fn names(n: &[&str]) -> Vec<String> { n.iter().map(|s| s.to_string()).collect() }
+    fn send(p: &Paths, st: &Ctx, peer: agent::Peer, req: Req) -> Result<Value> { handle_as(p, st, peer, req, 0, None, Ok) }
+    fn file(n: &[&str], hours: f64, scope: Scope) -> Req { Req::AccessRequest { names: names(n), hours, scope } }
+    fn id_of(v: &Value) -> String { v["id"].as_str().unwrap().to_string() }
+    fn decide(p: &Paths, st: &Ctx, id: &str, approve: bool) -> Result<Value> {
+        send(p, st, human(), Req::AccessRequestDecide { id: id.into(), approve })
+    }
+    fn status(p: &Paths, st: &Ctx, peer: agent::Peer, id: &str) -> Result<Value> {
+        send(p, st, peer, Req::AccessRequestStatus { id: id.into() })
+    }
+    fn listed(p: &Paths, st: &Ctx) -> Vec<AccessRequestView> {
+        serde_json::from_value(send(p, st, human(), Req::AccessRequestList).unwrap()["requests"].clone()).unwrap()
+    }
+    fn open_count(st: &Ctx) -> usize { st.lock().unwrap().requests.len() }
+    fn fake(root: (i32, u64), names: &[&str], phase: RequestPhase) -> AccessRequest {
+        AccessRequest { root, requester: agent::Caller::default(), names: self::names(names), files: vec![], hours: 1.0, scope: Scope::default(),
+            created: now(), expires: now() + 600, phase, changed: now() }
+    }
+    fn add_secret(p: &Paths, name: &str, tier: store::Tier, agent_allowed: bool, public: bool) {
+        let v = Karambit { paths: p.clone(), cfg: store::load_config(p).unwrap(), caller: Default::default(), run_cmd: None };
+        let f = v.build_file(name, tier, agent_allowed, public, &crypto::new_dek(), b"synthetic request", &v.pubkeys_local().unwrap(), None).unwrap();
+        store::save_secret(p, &f).unwrap();
+    }
+    /// Any Touch ID prompt or unwrap is a failure.
+    fn forbid_prompts() {
+        helper::AUTH_HOOK.with(|h| *h.borrow_mut() = Some(Box::new(|| panic!("no prompt may be shown"))));
+        helper::ECDH_HOOK.with(|h| *h.borrow_mut() = Some(Box::new(|_| panic!("no unwrap may run"))));
+    }
+    fn clear_hooks() {
+        helper::AUTH_HOOK.with(|h| { h.borrow_mut().take(); });
+        helper::ECDH_HOOK.with(|h| { h.borrow_mut().take(); });
+    }
+    fn events(p: &Paths, action: &str) -> usize {
+        audit::read(p, usize::MAX).unwrap().iter().filter(|e| e["action"] == action).count()
+    }
+
+    #[test]
+    fn file_stores_daemon_levels_and_requester() {
+        let (p, st) = grant_fixture("ar-file", &names(&["proj/a"]));
+        add_secret(&p, "proj/b", store::Tier::Bio, true, false);
+        forbid_prompts();
+        let root = me();
+        // A repeated name is dropped; the first one keeps its place.
+        let filed = send(&p, &st, session_peer("pi", root), file(&["proj/a", "proj/b", "proj/a"], 2.0, Scope::default())).unwrap();
+        assert_eq!((filed["state"].as_str(), &filed["names"], filed["hours"].as_f64()), (Some("pending"), &json!(["proj/a", "proj/b"]), Some(2.0)));
+        assert!(filed["replaced"].is_null());
+        assert_eq!(filed["remaining"], ACCESS_REQUEST_TTL_SECS);
+        assert_eq!(filed["scope_label"], "");
+        assert_eq!(events(&p, "daemon-access-request"), 2, "intent and outcome");
+        let views = listed(&p, &st);
+        assert_eq!(views.len(), 1);
+        let v = &views[0];
+        assert_eq!((v.id.as_str(), v.state.as_str()), (id_of(&filed).as_str(), "pending"));
+        let secrets: Vec<_> = v.secrets.iter().map(|s| (s.name.as_str(), s.tier, s.agent_allowed)).collect();
+        assert_eq!(secrets, [("proj/a", store::Tier::Bio, false), ("proj/b", store::Tier::Bio, true)]);
+        let session = format!("pid:{}@{}", root.0, root.1);
+        assert_eq!((v.requester.kind.as_deref(), v.requester.pid, v.requester.session.as_str()), (Some("pi"), root.0, session.as_str()));
+        assert_eq!((v.requester.cwd.as_deref(), &v.requester.chain[..]), (Some("~/synthetic"), &names(&["zsh", "pi"])[..]));
+        assert_eq!(v.grantee, Grantee::Session(session.clone()));
+        assert_eq!(v.grantee_label, format!("pi session {session}"));
+        assert_eq!((v.hours, v.scope.clone(), v.scope_label.as_str()), (2.0, Scope::default(), ""));
+        assert_eq!(v.prompt, "2 secrets: proj/a, proj/b");
+        assert!(v.expires > v.created && v.remaining <= ACCESS_REQUEST_TTL_SECS);
+        clear_hooks();
+        std::fs::remove_dir_all(&p.root).unwrap();
+    }
+
+    #[test]
+    fn file_refuses_who_may_not_ask_and_what_needs_no_request() {
+        let (p, st) = grant_fixture("ar-refuse", &names(&["proj/a"]));
+        add_secret(&p, "proj/pub", store::Tier::Open, false, true);
+        add_secret(&p, "proj/open", store::Tier::Open, true, false);
+        let bad_dir = p.root.join("bad\ndir");
+        let deep = p.root.join("d".repeat(130));
+        for dir in [&bad_dir, &deep] { std::fs::create_dir(dir).unwrap(); }
+        // A script pair whose interpreter sits in a folder with a newline in its name.
+        let (tool, script) = (bad_dir.join("tool"), p.root.join("run.js"));
+        std::fs::copy("/usr/bin/true", &tool).unwrap();
+        std::fs::write(&script, "synthetic\n").unwrap();
+        let pair = CommandBinding::Script { path: tool.to_str().unwrap().into(), sha256: String::new(), script: script.to_str().unwrap().into(), script_sha256: String::new() };
+        forbid_prompts();
+        let agent = || session_peer("pi", me());
+        let one = || file(&["proj/a"], 1.0, Scope::default());
+        let mut remote = agent();
+        remote.caller.remote = true;
+        remote.caller.remote_allowed = true;
+        let mut no_session = agent();
+        no_session.caller.session = None;
+        let mut dead = Sleeper::new();
+        let dead_root = dead.root;
+        dead.end();
+        let at = |dir: &Path| Scope { cwd: Some(dir.to_str().unwrap().into()), ..Scope::default() };
+        let too_many: Vec<String> = (0..=ACCESS_REQUEST_MAX_NAMES).map(|i| format!("proj/n{i}")).collect();
+        let cases: Vec<(&str, agent::Peer, Req, &str)> = vec![
+            ("human", human(), one(), "filed by agents"),
+            ("ssh", remote, one(), "refused over SSH"),
+            ("no session", no_session, one(), "no session identity"),
+            ("dead session", session_peer("pi", dead_root), one(), "session is not running"),
+            ("unknown name", agent(), file(&["proj/nope"], 1.0, Scope::default()), "no such secret"),
+            ("glob", agent(), file(&["proj/*"], 1.0, Scope::default()), "invalid secret name"),
+            ("source", agent(), file(&["sources/x/cred"], 1.0, Scope::default()), "reserved for source management"),
+            ("public", agent(), file(&["proj/pub"], 1.0, Scope::default()), "proj/pub: public, no request is needed"),
+            ("agents level", agent(), file(&["proj/open"], 1.0, Scope::default()), "proj/open: no approval is needed (Agents level)"),
+            ("both", agent(), file(&["proj/a", "proj/pub", "proj/open"], 1.0, Scope::default()), "proj/pub: public"),
+            ("no names", agent(), file(&[], 1.0, Scope::default()), "at least one secret"),
+            ("33 names", agent(), Req::AccessRequest { names: too_many, hours: 1.0, scope: Scope::default() }, "too many secrets in one request"),
+            ("hours 0", agent(), file(&["proj/a"], 0.0, Scope::default()), "invalid lease hours"),
+            ("hours 169", agent(), file(&["proj/a"], 169.0, Scope::default()), "invalid lease hours"),
+            ("hours nan", agent(), file(&["proj/a"], f64::NAN, Scope::default()), "invalid lease hours"),
+            ("shell", agent(), file(&["proj/a"], 1.0, Scope { cmds: vec!["/bin/sh".into()], ..Scope::default() }), "not permitted"),
+            ("no folder", agent(), file(&["proj/a"], 1.0, at(&p.root.join("missing"))), "invalid scope directory"),
+            ("folder with a newline", agent(), file(&["proj/a"], 1.0, at(&bad_dir)), "invalid scope directory"),
+            ("limits too long", agent(), file(&["proj/a"], 1.0, at(&deep)), "too long for one prompt"),
+            ("9 commands", agent(), file(&["proj/a"], 1.0, Scope { cmds: vec!["/usr/bin/true".into(); 9], ..Scope::default() }), "too many commands in one request"),
+            ("interpreter folder with a newline", agent(), file(&["proj/a"], 1.0, Scope { cmds: vec![pair], ..Scope::default() }), "invalid command path"),
+        ];
+        for (label, peer, req, why) in cases {
+            let error = format!("{:#}", send(&p, &st, peer, req).unwrap_err());
+            assert!(error.contains(why), "{label}: {error}");
+            assert_eq!(open_count(&st), 0, "{label} stored a request");
+        }
+        // The refusal for a public and an Agents-level secret names both of them in one message.
+        let error = send(&p, &st, agent(), file(&["proj/pub", "proj/open"], 1.0, Scope::default())).unwrap_err().to_string();
+        assert!(error.contains("proj/pub") && error.contains("proj/open"), "{error}");
+        clear_hooks();
+        std::fs::remove_dir_all(&p.root).unwrap();
+    }
+
+    #[test]
+    fn filing_rate_is_limited() {
+        let (p, st) = grant_fixture("ar-rate", &names(&["proj/a"]));
+        forbid_prompts();
+        let agent = || session_peer("pi", me());
+        let mut last = Value::Null;
+        for _ in 0..ACCESS_REQUEST_MAX_FILED_PER_SESSION { last = send(&p, &st, agent(), file(&["proj/a"], 1.0, Scope::default())).unwrap(); }
+        assert!(!last["replaced"].is_null(), "each filing replaces the one before");
+        let id = id_of(&last);
+        let error = send(&p, &st, agent(), file(&["proj/a"], 1.0, Scope::default())).unwrap_err().to_string();
+        assert!(error.contains("filed too many access requests"), "{error}");
+        assert_eq!(open_count(&st), 1);
+        assert_eq!(status(&p, &st, agent(), &id).unwrap()["state"], "pending");
+        // Another session has its own count.
+        let other = Sleeper::new();
+        send(&p, &st, session_peer("pi", other.root), file(&["proj/a"], 1.0, Scope::default())).unwrap();
+        // Old filings leave the window.
+        for f in st.lock().unwrap().request_filings.iter_mut() { f.1 -= ACCESS_REQUEST_FILED_WINDOW_SECS; }
+        send(&p, &st, agent(), file(&["proj/a"], 1.0, Scope::default())).unwrap();
+        // All sessions together are limited too.
+        st.lock().unwrap().request_filings = (0..ACCESS_REQUEST_MAX_FILED).map(|i| ((1_000_000 + i as i32, 1), now())).collect();
+        let error = send(&p, &st, agent(), file(&["proj/a"], 1.0, Scope::default())).unwrap_err().to_string();
+        assert!(error.contains("too many access requests were filed"), "{error}");
+        assert_eq!(st.lock().unwrap().request_filings.len(), ACCESS_REQUEST_MAX_FILED, "a refusal is not counted");
+        clear_hooks();
+        std::fs::remove_dir_all(&p.root).unwrap();
+    }
+
+    #[test]
+    fn file_caps_and_replacement() {
+        let all = names(&["proj/a", "proj/b", "proj/c", "proj/d", "proj/e", "proj/f"]);
+        let (p, st) = grant_fixture("ar-caps", &all);
+        forbid_prompts();
+        let agent = || session_peer("pi", me());
+        // The same name set (other order, other hours) replaces the old request with a new id.
+        let first = id_of(&send(&p, &st, agent(), file(&["proj/a", "proj/b"], 1.0, Scope::default())).unwrap());
+        let again = send(&p, &st, agent(), file(&["proj/b", "proj/a"], 3.0, Scope::default())).unwrap();
+        let second = id_of(&again);
+        assert_ne!(first, second);
+        assert_eq!(again["replaced"], first.as_str());
+        assert_eq!(open_count(&st), 1);
+        let error = decide(&p, &st, &first, true).unwrap_err().to_string();
+        assert!(error.contains("no pending access request"), "{error}");
+        assert!(status(&p, &st, agent(), &first).unwrap_err().to_string().contains("no such access request"));
+        assert_eq!(status(&p, &st, agent(), &second).unwrap()["hours"], 3.0);
+        // Four open requests per session; the fifth is refused, and nothing changes.
+        for name in ["proj/c", "proj/d", "proj/e"] { send(&p, &st, agent(), file(&[name], 1.0, Scope::default())).unwrap(); }
+        assert_eq!(open_count(&st), 4);
+        let error = send(&p, &st, agent(), file(&["proj/f"], 1.0, Scope::default())).unwrap_err().to_string();
+        assert!(error.contains("already has 4 open access requests"), "{error}");
+        assert_eq!(open_count(&st), 4);
+        // A request that is being decided is not replaced.
+        let c = st.lock().unwrap().requests.iter().find(|(_, r)| r.names == ["proj/c"]).map(|(id, _)| id.clone()).unwrap();
+        st.lock().unwrap().requests.get_mut(&c).unwrap().phase = RequestPhase::Deciding;
+        let error = send(&p, &st, agent(), file(&["proj/c"], 1.0, Scope::default())).unwrap_err().to_string();
+        assert!(error.contains("being decided"), "{error}");
+        assert_eq!(st.lock().unwrap().requests[&c].phase, RequestPhase::Deciding);
+        // Sixteen open requests in total.
+        st.lock().unwrap().requests.clear();
+        for i in 0..ACCESS_REQUEST_MAX_OPEN {
+            st.lock().unwrap().requests.insert(format!("other{i:02}"), fake((1_000_000 + i as i32, 1), &["proj/a"], RequestPhase::Pending));
+        }
+        let error = send(&p, &st, agent(), file(&["proj/a"], 1.0, Scope::default())).unwrap_err().to_string();
+        assert!(error.contains("too many open access requests"), "{error}");
+        assert_eq!(open_count(&st), ACCESS_REQUEST_MAX_OPEN);
+        // 64 stored: the oldest finished request makes room.
+        st.lock().unwrap().requests.clear();
+        for i in 0..ACCESS_REQUEST_MAX_STORED {
+            let mut r = fake((1_000_000, 1), &["proj/a"], RequestPhase::Denied);
+            r.changed = now() - 10 - i as u64;
+            st.lock().unwrap().requests.insert(format!("done{i:02}"), r);
+        }
+        send(&p, &st, agent(), file(&["proj/a"], 1.0, Scope::default())).unwrap();
+        let g = st.lock().unwrap();
+        assert_eq!(g.requests.len(), ACCESS_REQUEST_MAX_STORED);
+        assert!(g.requests.contains_key("done00") && !g.requests.contains_key("done63"));
+        drop(g);
+        clear_hooks();
+        std::fs::remove_dir_all(&p.root).unwrap();
+    }
+
+    #[test]
+    fn approve_grants_only_the_session_with_one_prompt() {
+        let (p, st) = grant_fixture("ar-approve", &names(&["proj/a", "proj/b"]));
+        let other = Sleeper::new();
+        let root = me();
+        forbid_prompts();
+        let scope = Scope { max_uses: Some(3), ..Scope::default() };
+        let id = id_of(&send(&p, &st, session_peer("pi", root), file(&["proj/a", "proj/b"], 1.5, scope.clone())).unwrap());
+        let (calls, auths) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+        software_ecdh(calls.clone());
+        let counter = auths.clone();
+        helper::AUTH_HOOK.with(|h| *h.borrow_mut() = Some(Box::new(move || { counter.set(counter.get() + 1); Ok(()) })));
+        let done = decide(&p, &st, &id, true).unwrap();
+        assert_eq!((done["state"].as_str(), done["leases"].as_array().map(Vec::len)), (Some("approved"), Some(2)));
+        assert_eq!((calls.get(), auths.get()), (1, 0), "one unwrap batch, no second prompt");
+        let grantee = Grantee::Session(format!("pid:{}@{}", root.0, root.1));
+        {
+            let g = st.lock().unwrap();
+            assert_eq!(g.leases.len(), 2);
+            for name in ["proj/a", "proj/b"] {
+                assert_eq!(g.leases.0[name].len(), 1, "no other grantee gets access");
+                let held = &g.leases.0[name][&grantee];
+                assert_eq!((&held.info.to, held.root, &held.scope), (&grantee, Some(root), &scope));
+                assert!((5399..=5400).contains(&(held.info.expires - held.info.granted)), "1.5 hours");
+            }
+        }
+        let want = |peer: agent::Peer| handle_effect(&p, &st, peer, Req::Use { names: names(&["proj/a"]), cmd: None }, 0).unwrap();
+        assert!(want(session_peer("pi", root))["deks"]["proj/a"].is_string());
+        assert!(want(session_peer("pi", other.root))["deks"]["proj/a"].is_null(), "another session of the same kind gets nothing");
+        assert_eq!(status(&p, &st, session_peer("pi", root), &id).unwrap()["state"], "approved");
+        // A decided request is spent: neither a second approval nor a denial runs.
+        forbid_prompts();
+        for approve in [true, false] {
+            let error = decide(&p, &st, &id, approve).unwrap_err().to_string();
+            assert!(error.contains("no pending access request"), "{error}");
+        }
+        assert_eq!((st.lock().unwrap().leases.len(), calls.get()), (2, 1));
+        clear_hooks();
+        std::fs::remove_dir_all(&p.root).unwrap();
+    }
+
+    #[test]
+    fn deny_ends_the_request_without_a_prompt() {
+        let (p, st) = grant_fixture("ar-deny", &names(&["proj/a"]));
+        forbid_prompts();
+        let id = id_of(&send(&p, &st, session_peer("pi", me()), file(&["proj/a"], 1.0, Scope::default())).unwrap());
+        let denied = decide(&p, &st, &id, false).unwrap();
+        assert_eq!((denied["id"].as_str(), denied["state"].as_str()), (Some(id.as_str()), Some("denied")));
+        let seen = status(&p, &st, session_peer("pi", me()), &id).unwrap();
+        assert_eq!((seen["state"].as_str(), seen["remaining"].as_u64()), (Some("denied"), Some(0)));
+        assert!(st.lock().unwrap().requests[&id].files.is_empty(), "the snapshot is dropped");
+        assert!(decide(&p, &st, &id, true).unwrap_err().to_string().contains("no pending access request"));
+        assert!(st.lock().unwrap().leases.is_empty());
+        assert!(listed(&p, &st).is_empty());
+        assert_eq!(events(&p, "access-request-denied"), 1);
+        clear_hooks();
+        std::fs::remove_dir_all(&p.root).unwrap();
+    }
+
+    #[test]
+    fn approve_refuses_when_a_secret_changed() {
+        let (p, st) = grant_fixture("ar-changed", &names(&["proj/a", "proj/b"]));
+        forbid_prompts();
+        let agent = || session_peer("pi", me());
+        // (a) The policy of one file changed after filing.
+        let id = id_of(&send(&p, &st, agent(), file(&["proj/a", "proj/b"], 1.0, Scope::default())).unwrap());
+        let mut changed = store::load_secret(&p, "proj/a").unwrap();
+        changed.agent_allowed = true;
+        store::save_secret(&p, &changed).unwrap();
+        let error = decide(&p, &st, &id, true).unwrap_err().to_string();
+        assert!(error.contains("changed since the request"), "{error}");
+        assert!(st.lock().unwrap().leases.is_empty());
+        assert_eq!(status(&p, &st, agent(), &id).unwrap()["state"], "failed");
+        assert_eq!(events(&p, "access-request-failed"), 1);
+        // (b) A new request, then one file is deleted.
+        let id = id_of(&send(&p, &st, agent(), file(&["proj/a", "proj/b"], 1.0, Scope::default())).unwrap());
+        std::fs::remove_file(p.secret("proj/b").unwrap()).unwrap();
+        assert!(decide(&p, &st, &id, true).is_err());
+        assert!(st.lock().unwrap().leases.is_empty());
+        assert_eq!(status(&p, &st, agent(), &id).unwrap()["state"], "failed");
+        clear_hooks();
+        std::fs::remove_dir_all(&p.root).unwrap();
+    }
+
+    #[test]
+    fn approve_refuses_when_a_command_limit_changed() {
+        let (p, st) = grant_fixture("ar-cmd", &names(&["proj/a"]));
+        let tool = p.root.join("tool");
+        std::fs::copy("/usr/bin/true", &tool).unwrap();
+        forbid_prompts();
+        let agent = || session_peer("pi", me());
+        let scope = Scope { cmds: vec![tool.to_str().unwrap().into()], ..Scope::default() };
+        let id = id_of(&send(&p, &st, agent(), file(&["proj/a"], 1.0, scope)).unwrap());
+        // The pinned file changes after filing.
+        std::io::Write::write_all(&mut std::fs::OpenOptions::new().append(true).open(&tool).unwrap(), b"\0").unwrap();
+        let error = format!("{:#}", decide(&p, &st, &id, true).unwrap_err());
+        assert!(error.contains("a folder or command limit changed"), "{error}");
+        assert!(st.lock().unwrap().leases.is_empty());
+        assert_eq!(status(&p, &st, agent(), &id).unwrap()["state"], "failed");
+        clear_hooks();
+        std::fs::remove_dir_all(&p.root).unwrap();
+    }
+
+    #[test]
+    fn approve_refuses_a_dead_requester() {
+        let (p, st) = grant_fixture("ar-dead", &names(&["proj/a", "proj/b"]));
+        forbid_prompts();
+        let mut gone = Sleeper::new();
+        let id = id_of(&send(&p, &st, session_peer("pi", gone.root), file(&["proj/a"], 1.0, Scope::default())).unwrap());
+        gone.end();
+        let error = format!("{:#}", decide(&p, &st, &id, true).unwrap_err());
+        assert!(error.contains("isn't running"), "{error}");
+        assert!(st.lock().unwrap().leases.is_empty());
+        assert_eq!(st.lock().unwrap().requests[&id].phase, RequestPhase::Failed);
+        // The reaper expires a pending request of an ended session, and only that one.
+        let mut ended = Sleeper::new();
+        let live = id_of(&send(&p, &st, session_peer("pi", me()), file(&["proj/a"], 1.0, Scope::default())).unwrap());
+        let dead = id_of(&send(&p, &st, session_peer("pi", ended.root), file(&["proj/b"], 1.0, Scope::default())).unwrap());
+        ended.end();
+        expire_requests(&p, &st, now());
+        let g = st.lock().unwrap();
+        assert_eq!((g.requests[&live].phase, g.requests[&dead].phase), (RequestPhase::Pending, RequestPhase::Expired));
+        assert!(g.requests[&dead].files.is_empty());
+        drop(g);
+        assert_eq!(events(&p, "access-request-expired"), 1);
+        clear_hooks();
+        std::fs::remove_dir_all(&p.root).unwrap();
+    }
+
+    #[test]
+    fn expiry_and_sweep() {
+        let (p, st) = grant_fixture("ar-expiry", &names(&["proj/a"]));
+        forbid_prompts();
+        let agent = || session_peer("pi", me());
+        let id = id_of(&send(&p, &st, agent(), file(&["proj/a"], 1.0, Scope::default())).unwrap());
+        assert!(st.lock().unwrap().keeps_alive(now()), "a pending request keeps the daemon alive");
+        st.lock().unwrap().requests.get_mut(&id).unwrap().expires = now() - 1;
+        let seen = status(&p, &st, agent(), &id).unwrap();
+        assert_eq!((seen["state"].as_str(), seen["remaining"].as_u64()), (Some("expired"), Some(0)));
+        assert!(!st.lock().unwrap().keeps_alive(now()), "a finished request does not");
+        assert!(decide(&p, &st, &id, true).unwrap_err().to_string().contains("no pending access request"));
+        assert_eq!(events(&p, "access-request-expired"), 1);
+        // A finished request is forgotten after the keep time.
+        st.lock().unwrap().requests.get_mut(&id).unwrap().changed = now() - ACCESS_REQUEST_KEEP_SECS - 1;
+        assert!(status(&p, &st, agent(), &id).unwrap_err().to_string().contains("no such access request"));
+        assert_eq!(open_count(&st), 0);
+        // A decision that never came back is forgotten later; a fresh one stays and does not keep the daemon alive.
+        {
+            let mut g = st.lock().unwrap();
+            let mut old = fake(me(), &["proj/a"], RequestPhase::Deciding);
+            old.changed = now() - ACCESS_REQUEST_DECIDING_SECS - 1;
+            g.requests.insert("old".into(), old);
+            g.requests.insert("fresh".into(), fake(me(), &["proj/b"], RequestPhase::Deciding));
+            assert!(sweep_requests(&mut g, now()).is_empty());
+            assert_eq!(g.requests.keys().collect::<Vec<_>>(), ["fresh"]);
+            assert!(!g.keeps_alive(now()));
+        }
+        clear_hooks();
+        std::fs::remove_dir_all(&p.root).unwrap();
+    }
+
+    #[test]
+    fn status_and_cancel_are_for_the_requesting_session_only() {
+        let (p, st) = grant_fixture("ar-own", &names(&["proj/a"]));
+        forbid_prompts();
+        let other = Sleeper::new();
+        let id = id_of(&send(&p, &st, session_peer("pi", me()), file(&["proj/a"], 1.0, Scope::default())).unwrap());
+        let status_of = |peer: agent::Peer, id: &str| status(&p, &st, peer, id).unwrap_err().to_string();
+        let cancel_of = |peer: agent::Peer, id: &str| send(&p, &st, peer, Req::AccessRequestCancel { id: id.into() }).unwrap_err().to_string();
+        let missing = status_of(session_peer("pi", me()), "ffffffffffff");
+        assert_eq!(missing, "no such access request");
+        for peer in [session_peer("pi", other.root), human()] {
+            assert_eq!(status_of(peer.clone(), &id), missing, "same error as a missing id");
+            assert_eq!(cancel_of(peer, &id), missing);
+        }
+        assert_eq!(open_count(&st), 1);
+        assert_eq!(status(&p, &st, session_peer("pi", me()), &id).unwrap()["state"], "pending");
+        // A request being decided cannot be canceled; a finished one is gone for cancel.
+        st.lock().unwrap().requests.get_mut(&id).unwrap().phase = RequestPhase::Deciding;
+        assert_eq!(cancel_of(session_peer("pi", me()), &id), "the request is being decided");
+        st.lock().unwrap().requests.get_mut(&id).unwrap().phase = RequestPhase::Denied;
+        assert_eq!(cancel_of(session_peer("pi", me()), &id), missing);
+        st.lock().unwrap().requests.get_mut(&id).unwrap().phase = RequestPhase::Pending;
+        let canceled = send(&p, &st, session_peer("pi", me()), Req::AccessRequestCancel { id: id.clone() }).unwrap();
+        assert_eq!((canceled["id"].as_str(), canceled["state"].as_str()), (Some(id.as_str()), Some("canceled")));
+        assert_eq!(open_count(&st), 0);
+        assert_eq!(status_of(session_peer("pi", me()), &id), missing);
+        assert_eq!(events(&p, "access-request-canceled"), 1);
+        clear_hooks();
+        std::fs::remove_dir_all(&p.root).unwrap();
+    }
+
+    #[test]
+    fn block_clears_pending_requests() {
+        let (p, st) = grant_fixture("ar-block", &names(&["proj/a"]));
+        forbid_prompts();
+        let id = id_of(&send(&p, &st, session_peer("pi", me()), file(&["proj/a"], 1.0, Scope::default())).unwrap());
+        st.lock().unwrap().leases.put(grantee_lease("proj/a", Grantee::Kind("pi".into()), 600, Scope::default())).unwrap();
+        helper::AUTH_HOOK.with(|h| *h.borrow_mut() = Some(Box::new(|| Ok(()))));
+        send(&p, &st, human(), Req::Kill { agent: None, session: None, all: true, revive: false }).unwrap();
+        assert!(st.lock().unwrap().requests.is_empty());
+        assert!(st.lock().unwrap().leases.is_empty());
+        forbid_prompts();
+        assert!(decide(&p, &st, &id, true).unwrap_err().to_string().contains("no pending access request"));
+        clear_hooks();
+        std::fs::remove_dir_all(&p.root).unwrap();
+    }
+
+    #[test]
+    fn long_lists_use_a_daemon_summary() {
+        let few = names(&["a/x", "b/y"]);
+        assert_eq!(approval_names_or(&few, Some("2 secrets (request abc)")).unwrap(), "2 secrets: a/x, b/y");
+        let many: Vec<String> = (0..12).map(|i| format!("proj/key-{i:03}")).collect();
+        assert_eq!(approval_names_or(&many, Some("12 secrets (request abc)")).unwrap(), "12 secrets (request abc)");
+        assert!(approval_names_or(&many, None).unwrap_err().to_string().contains("too many secrets for one prompt"));
+        assert!(approval_names_or(&many, Some("12 secrets\n(request abc)")).is_err(), "a control character is refused");
+        assert!(approval_names_or(&many, Some(&"s".repeat(121))).is_err(), "a summary that would be cut is refused");
+        // End to end: 12 long names do not fit the prompt field, so the request carries a daemon summary.
+        let long: Vec<String> = (0..12).map(|i| format!("proj/long-secret-name-{i}-{}", "x".repeat(8))).collect();
+        let (p, st) = grant_fixture("ar-long", &long);
+        forbid_prompts();
+        let all: Vec<&str> = long.iter().map(String::as_str).collect();
+        let id = id_of(&send(&p, &st, session_peer("pi", me()), file(&all, 1.0, Scope::default())).unwrap());
+        let views = listed(&p, &st);
+        assert_eq!(views[0].prompt, format!("12 secrets (request {id})"));
+        assert_eq!(views[0].secrets.len(), 12);
+        let calls = Rc::new(Cell::new(0));
+        software_ecdh(calls.clone());
+        helper::AUTH_HOOK.with(|h| *h.borrow_mut() = Some(Box::new(|| panic!("all secrets are Touch ID ones: one unwrap, no extra prompt"))));
+        let done = decide(&p, &st, &id, true).unwrap();
+        assert_eq!(done["leases"].as_array().map(Vec::len), Some(12));
+        assert_eq!((calls.get(), st.lock().unwrap().leases.len()), (1, 12));
+        // A plain `lease grant` of the same list is still refused.
+        forbid_prompts();
+        let error = handle(&p, &st, std::process::id() as i32, Req::GrantLease { names: long, grantee: Grantee::Any, hours: 1.0, scope: Scope::default() }, 0).unwrap_err().to_string();
+        assert!(error.contains("too many secrets for one prompt"), "{error}");
+        clear_hooks();
+        std::fs::remove_dir_all(&p.root).unwrap();
+    }
+
+    #[test]
+    fn wire_shape() {
+        let parse = |v: Value| serde_json::from_value::<Req>(v).unwrap();
+        let filed = parse(json!({"op": "access_request", "names": ["a/b"], "hours": 1.0}));
+        assert!(matches!(&filed, Req::AccessRequest { names, hours, scope } if names == &["a/b"] && *hours == 1.0 && scope.is_empty()));
+        let status = parse(json!({"op": "access_request_status", "id": "x"}));
+        let cancel = parse(json!({"op": "access_request_cancel", "id": "x"}));
+        let list = parse(json!({"op": "access_request_list"}));
+        let decide = parse(json!({"op": "access_request_decide", "id": "x", "approve": true}));
+        assert!(matches!(&decide, Req::AccessRequestDecide { id, approve: true } if id == "x"));
+        for (req, verb) in [(&filed, None), (&status, None), (&cancel, None), (&list, Some(fence::Verb::LeaseGrant)), (&decide, Some(fence::Verb::LeaseGrant))] {
+            assert_eq!(fence::request_verb(req), verb, "{req:?}");
+        }
     }
 }
 
@@ -7704,6 +8674,8 @@ mod capability_fence_tests {
             (Verb::ConfigRelax, Req::ChangeConfig { key: "agent-process-names".into(), value: "".into() }),
             (Verb::LeaseGrant, Req::GrantLease { names: vec!["test/agentok".into()], grantee: Grantee::Any, hours: 1.0, scope: Scope::default() }),
             (Verb::LeaseGrant, Req::Grant { leases: vec![GrantItem { name: "test/bio".into(), dek: B64.encode([1; 32]), to: Grantee::Any, root: None, expires: u64::MAX, scope: Scope::default(), by: "forged".into() }] }),
+            (Verb::LeaseGrant, Req::AccessRequestList),
+            (Verb::LeaseGrant, Req::AccessRequestDecide { id: "000000000000".into(), approve: true }),
             (Verb::HumanUnlock, Req::HumanUnlock { names: vec!["test/bio".into()] }),
             (Verb::KeysUpgrade, Req::UpgradeKeys),
             (Verb::HelperPin, Req::HelperPin { stage_daemon: None, stage_helper: None }),
@@ -7816,7 +8788,8 @@ mod capability_fence_tests {
         for (verb, req) in fenced_requests() {
             let what = fence::AGENT_DENIED_VERBS.iter().find(|r| r.verb == verb).unwrap().what;
             // SsoPortalLimit/SsoLimit have no dispatch-level audit action (the limit operation audits its own commits).
-            let expect_audit = !matches!(req, Req::SsoPortalLimit { .. } | Req::SsoLimit { .. } | Req::SourceList);
+            // SourceList and AccessRequestList have no row either (read-only; the list is polled).
+            let expect_audit = !matches!(req, Req::SsoPortalLimit { .. } | Req::SsoLimit { .. } | Req::SourceList | Req::AccessRequestList);
             let before = snapshot(&p, &st);
             let events_before = crate::audit::read(&p, usize::MAX).unwrap().len();
             let label = format!("{req:?}").chars().take(40).collect::<String>();
@@ -7849,7 +8822,7 @@ mod capability_fence_tests {
         let st = source_context();
         for (verb, req) in fenced_requests() {
             let what = fence::AGENT_DENIED_VERBS.iter().find(|r| r.verb == verb).unwrap().what;
-            let expect_audit = !matches!(req, Req::SsoPortalLimit { .. } | Req::SsoLimit { .. } | Req::SourceList);
+            let expect_audit = !matches!(req, Req::SsoPortalLimit { .. } | Req::SsoLimit { .. } | Req::SourceList | Req::AccessRequestList);
             let before = snapshot(&p, &st);
             let events_before = crate::audit::read(&p, usize::MAX).unwrap().len();
             let label = format!("{req:?}").chars().take(40).collect::<String>();
@@ -10834,6 +11807,8 @@ int main(int argc,char **argv) {
         for mode in ["agent-denied", "invalid", "removed", "aba", "session-aba", "hash", "mint-fail", "binding-mint"] {
             let (f, req) = sso_fixture(mode);
             if mode == "invalid" { f.st.lock().unwrap().sso_profiles.get_mut("aws/static").unwrap().dek_sha256 = None; }
+            // An Only-me profile is open to an agent with a per-key lease; this case proves the refusal without one.
+            if mode == "agent-denied" { f.st.lock().unwrap().leases.clear(); }
             let prepared = f.send(req);
             if matches!(mode, "agent-denied" | "invalid") { assert!(prepared.is_err(), "{mode}"); assert!(f.st.lock().unwrap().aws.is_empty()); continue; }
             let prepared = prepared.unwrap();
@@ -10857,6 +11832,74 @@ int main(int argc,char **argv) {
             assert_eq!(g.leases["aws/static"].uses, u32::from(matches!(mode, "hash" | "mint-fail" | "binding-mint")), "{mode}");
             drop(g); assert!(!bound(&f));
         }
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn launch_sso_only_me_needs_a_per_key_lease() {
+        // The "agent-denied" fixture is an Only me + Touch ID profile with a live per-key lease for this agent.
+        type Change = fn(&Fixture);
+        let cases: [(&str, Change, bool); 6] = [
+            ("lease", |_| (), true),
+            ("no lease", |f| f.st.lock().unwrap().leases.clear(), false),
+            ("lease of another grantee", |f| {
+                let mut held = f.st.lock().unwrap().leases.remove("aws/static").unwrap();
+                held.info.to = Grantee::Kind("other-agent".into());
+                f.st.lock().unwrap().leases.insert("aws/static".into(), held);
+            }, false),
+            ("expired lease", |f| f.st.lock().unwrap().leases.get_mut("aws/static").unwrap().info.expires = now() - 1, false),
+            ("retired Open-tier Only me", |f| {
+                let mut g = f.st.lock().unwrap();
+                let reg = g.sso_profiles.get_mut("aws/static").unwrap();
+                (reg.tier, reg.agent_allowed) = (store::Tier::Open, false);
+            }, false),
+            ("YOLO folder access only", |f| {
+                let mut g = f.st.lock().unwrap();
+                let held = g.leases.remove("aws/static").unwrap();
+                let file = store::load_secret(&f.p, "aws/static").unwrap();
+                let info = LeaseInfo { name: "aws/".into(), ..held.info.clone() };
+                let keys = HashMap::from([("aws/static".to_string(), (file, Held { scope: Scope::default(), ..held }))]);
+                g.yolos.insert(("aws".into(), Grantee::Any), Yolo { info, root: None, keys, added: Default::default() });
+            }, false),
+        ];
+        for (label, change, allowed) in cases {
+            let (f, req) = sso_fixture("agent-denied");
+            change(&f);
+            let prepared = f.send(req);
+            assert!(f.st.lock().unwrap().aws.is_empty(), "{label}");
+            if allowed { assert_eq!(prepared.expect(label).as_object().unwrap().len(), 2, "{label}"); }
+            else { assert_eq!(prepared.expect_err(label).to_string(), "launch refused", "{label}"); }
+        }
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn launch_sso_only_me_lease_redeems_without_a_prompt() {
+        let (mut f, req) = sso_fixture("agent-denied");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        f.http_port = listener.local_addr().unwrap().port();
+        let st = f.st.clone(); let p = f.p.clone();
+        let http = std::thread::spawn(move || { for _ in 0..2 { serve_aws(listener.accept().unwrap().0, &st, &p).unwrap(); } });
+        let prepared = f.send(req).unwrap();
+        // No auth setup is given: a prompt would reach the real helper in the daemon thread and the delivery below would not finish.
+        let mut shim = Shim::start_setups(&f, json!({"op":"launch_bind","id":prepared["id"]}), false, None, Default::default());
+        assert_eq!(shim.response(), "bound");
+        shim.child.stdin.as_mut().unwrap().write_all(b"S").unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
+        while !std::fs::read_to_string(shim.ready.with_extension("result")).is_ok_and(|r| r == "aws-delivered") {
+            assert!(shim.child.try_wait().unwrap().is_none(), "SSO shim exited");
+            assert!(Instant::now() < until, "SSO delivery timeout");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        http.join().unwrap();
+        {
+            let g = f.st.lock().unwrap();
+            assert_eq!(g.aws.len(), 1);
+            assert_eq!(g.aws.values().next().unwrap().sso.as_deref(), Some("aws/static"));
+            assert_eq!(g.leases["aws/static"].uses, 1);
+        }
+        shim.finish(b'e');
+        assert!(f.st.lock().unwrap().aws.is_empty()); assert!(!bound(&f));
     }
 
     #[test]
