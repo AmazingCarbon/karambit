@@ -27,7 +27,7 @@ All notable changes to Karambit are listed here. The format follows
   It is a snapshot: profiles that you add or import later are not covered. The CLI and the app list the profiles
   before the prompt. When the names do not fit the prompt, the daemon builds a summary from counts and its own
   records, so read the list first. All or nothing: if one profile cannot get the lease, none does. The app
-  has a **Temporary access** button on a signed-in portal. The helper does not change.
+  has a **Give access** button on a signed-in portal. The helper does not change.
 - Several folders in one temporary access: repeat `--cwd` on `karambit lease grant` (at most 8). The limit passes
   when the agent's working folder is under any of them. The Touch ID prompt lists every folder, and a limits
   text that does not fit the prompt is refused, not shortened. `karambit request --cwd` still takes one folder.
