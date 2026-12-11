@@ -550,8 +550,8 @@ enum RequestCmd {
 
 #[derive(Subcommand)]
 enum LeaseCmd {
-    /// Grant temporary access with Touch ID (human-only, globs ok, or a whole SSO portal).
-    #[command(long_about = "Let agents use Agents · Touch ID secrets without a prompt for a while (human-only, one Touch ID). With --portal, one grant covers every profile of a signed-in AWS SSO portal.\n\nExamples:\n  karambit lease grant stripe/live-key --to claude --hours 2 --cwd ~/code/myapp\n  karambit lease grant --portal main --to claude --hours 2 --cwd ~/code/myapp\n  karambit lease grant --portal main --account 111111111111 --to claude --hours 2")]
+    /// Grant temporary access with Touch ID (human-only, globs ok, a whole folder, or a whole SSO portal).
+    #[command(long_about = "Let agents use Agents · Touch ID secrets without a prompt for a while (human-only, one Touch ID). With --folder, one grant covers every secret in a folder. With --portal, one grant covers every profile of a signed-in AWS SSO portal.\n\nExamples:\n  karambit lease grant stripe/live-key --to claude --hours 2 --cwd ~/code/myapp\n  karambit lease grant stripe/live-key --to claude --hours 2 --cwd ~/code/api --cwd ~/code/web\n  karambit lease grant --folder deploy --to claude --hours 2 --cwd ~/code/myapp\n  karambit lease grant --portal main --to claude --hours 2 --cwd ~/code/myapp\n  karambit lease grant --portal main --account 111111111111 --to claude --hours 2")]
     Grant {
         /// Secret names or globs.
         patterns: Vec<String>,
@@ -559,17 +559,20 @@ enum LeaseCmd {
         #[arg(long, conflicts_with = "patterns")]
         portal: Option<String>,
         /// With --portal: only the profiles in these AWS account ids (repeat the option, or separate with commas).
-        #[arg(long = "account", value_name = "ID", value_delimiter = ',', requires = "portal")]
+        #[arg(long = "account", value_name = "ID", value_delimiter = ',', requires = "portal", conflicts_with = "folder")]
         accounts: Vec<String>,
+        /// Every secret in this folder (except Public ones), instead of names: the daemon makes the list and you see it before Touch ID. A snapshot: secrets added later are not included.
+        #[arg(long, conflicts_with_all = ["patterns", "portal"])]
+        folder: Option<String>,
         /// Hours until it expires (max 168). Fractions ok: 0.5 = 30 min.
         #[arg(long, default_value_t = 3.0)]
         hours: f64,
         /// Who may use it: any | pi | claude | codex | ... | session:pid:<n>@<start> | <pid>
         #[arg(long, default_value = "any")]
         to: String,
-        /// Only when the agent's working directory is under this path.
+        /// Only when the agent's working directory is under this path. Repeat the option for several folders (at most 8): the agent must be under one of them.
         #[arg(long)]
-        cwd: Option<String>,
+        cwd: Vec<String>,
         /// Pin these programs (comma-separated absolute paths or unambiguous names). Shells are refused;
         /// interpreters (node, python, ...) need --script.
         #[arg(long, value_delimiter = ',')]
@@ -1516,12 +1519,15 @@ fn dispatch(cli: Cli, mut v: Karambit) -> Result<ExitCode> {
             else if ys.is_empty() { println!("no active YOLO access"); }
             else { for y in ys { println!("{}/  YOLO  {}  {} left", y.path, y.to_label, dur(y.remaining)); } }
         }
-        Cmd::Lease { cmd: LeaseCmd::Grant { patterns, portal, accounts, hours, to, cwd, cmd, script, max_uses } } => {
+        Cmd::Lease { cmd: LeaseCmd::Grant { patterns, portal, accounts, folder, hours, to, cwd, cmd, script, max_uses } } => {
             let g = karambit_core::lease::Grantee::parse(&to)?;
             let cmds = karambit_core::lease::command_bindings(&cmd, &script, &std::env::current_dir()?)?;
-            let scope = karambit_core::daemon::Scope { cwd, cmds, max_uses };
+            let mut scope = karambit_core::daemon::Scope { cmds, max_uses, ..Default::default() };
+            scope.set_folders(cwd);
             if let Some(portal) = portal {
                 portal_grant(&v, &portal, &accounts, &g, hours, &scope, cli.json)?;
+            } else if let Some(folder) = folder {
+                folder_grant(&v, &folder, &g, hours, &scope, cli.json)?;
             } else {
                 let got = v.grant_lease(&patterns, &g, hours, &scope)?;
                 for l in got {
@@ -1801,12 +1807,25 @@ fn request_call<T>(r: Result<T>) -> Result<T> {
     } else { e })
 }
 
-/// A daemon older than this command answers the portal grant requests with `bad request`.
+/// A daemon older than this command answers the portal and folder grant requests with `bad request`.
 /// The user runs this command, so the text says what the user does (not `request_call`'s agent text).
 fn portal_call<T>(r: Result<T>) -> Result<T> {
     r.map_err(|e| if e.to_string().starts_with("bad request") {
         anyhow::anyhow!("the running karambit daemon is older than this command; restart it with `karambit daemon stop`, or reinstall karambit")
     } else { e })
+}
+
+/// The `to:` / `access:` / `ends:` lines of a grant preview (portal and folder).
+fn grant_terms_lines(grantee_label: &str, hours: f64, scope_label: &str, expires: u64) {
+    println!("  to:      {grantee_label}");
+    println!("  access:  {hours}h, limits: {}", if scope_label.is_empty() { "no limits" } else { scope_label });
+    println!("  ends:    {} ({})", when(expires), dur(expires.saturating_sub(karambit_core::store::now())));
+}
+
+/// The closing lines of a grant preview: a summary prompt does not list the names (the human reads them above), then what Touch ID will show.
+fn grant_prompt_lines(names_in_prompt: bool, prompt: &str, grantee_label: &str) {
+    if !names_in_prompt { println!("The Touch ID prompt does not list the names. Read the list above before you approve."); }
+    println!("Touch ID will show: \"{prompt}\" for \"{grantee_label}\"");
 }
 
 /// `karambit lease grant --portal NAME`: show the list the daemon resolved, then grant exactly that list.
@@ -1820,13 +1839,9 @@ fn portal_grant(v: &Karambit, portal: &str, accounts: &[String], g: &karambit_co
         let (name_w, acct_w) = (rows.iter().map(|r| r.0.chars().count()).max().unwrap_or(0), rows.iter().map(|r| r.1.chars().count()).max().unwrap_or(0));
         for (name, acct, level) in &rows { println!("  {name:<name_w$}   {acct:<acct_w$}   {level}"); }
         if !view.skipped_public.is_empty() { println!("  not included (Public, no access is needed): {}", view.skipped_public.join(", ")); }
-        println!("  to:      {}", view.grantee_label);
-        println!("  access:  {}h, limits: {}", view.hours, if view.scope_label.is_empty() { "no limits" } else { &view.scope_label });
-        println!("  ends:    {} ({})", when(view.expires), dur(view.expires.saturating_sub(karambit_core::store::now())));
+        grant_terms_lines(&view.grantee_label, view.hours, &view.scope_label, view.expires);
         println!("  A snapshot: profiles that you add or import later are not included.");
-        // A summary prompt does not list the profile names: the human reads them above.
-        if !view.names_in_prompt { println!("The Touch ID prompt does not list the names. Read the list above before you approve."); }
-        println!("Touch ID will show: \"{}\" for \"{}\"", view.prompt, view.grantee_label);
+        grant_prompt_lines(view.names_in_prompt, &view.prompt, &view.grantee_label);
     }
     let leases = portal_call(v.grant_portal_lease(&view.portal, &view.accounts, &view.grantee, view.hours, &view.scope, &view.digest))?;
     if json { print_json(&json!(leases)); } else {
@@ -1834,6 +1849,31 @@ fn portal_grant(v: &Karambit, portal: &str, accounts: &[String], g: &karambit_co
         let sc = if first.scope.is_empty() { String::new() } else { format!(" [{}]", first.scope.label()) };
         println!("leased {} profile{} of portal {} to {}{sc} until {} ({})", leases.len(), if leases.len() == 1 { "" } else { "s" }, view.portal, first.info.to_label, when(first.info.expires), dur(first.info.remaining));
         println!("Profiles that you add or import later are not covered. Run the command again for them.");
+        println!("See it with: karambit lease ls");
+    }
+    Ok(())
+}
+
+/// `karambit lease grant --folder NAME`: show the list the daemon made, then grant exactly that list.
+fn folder_grant(v: &Karambit, folder: &str, g: &karambit_core::lease::Grantee, hours: f64, scope: &karambit_core::daemon::Scope, json: bool) -> Result<()> {
+    let view = portal_call(v.folder_grant_preview(folder, g, hours, scope))?;
+    if json { print_json(&json!(view)); } else {
+        let n = view.secrets.len();
+        println!("folder {}/: {n} secret{}", view.prefix, if n == 1 { "" } else { "s" });
+        let rows: Vec<(&str, &str)> = view.secrets.iter().map(|s| (s.name.as_str(), explain::level_label(explain::level(s.tier, s.agent_allowed, false)))).collect();
+        let name_w = rows.iter().map(|r| r.0.chars().count()).max().unwrap_or(0);
+        for (name, level) in &rows { println!("  {name:<name_w$}   {level}"); }
+        if !view.skipped_public.is_empty() { println!("  not included (Public, no access is needed): {}", view.skipped_public.join(", ")); }
+        grant_terms_lines(&view.grantee_label, view.hours, &view.scope_label, view.expires);
+        println!("  A snapshot: secrets that you add later are not included.");
+        grant_prompt_lines(view.names_in_prompt, &view.prompt, &view.grantee_label);
+    }
+    let leases = portal_call(v.grant_folder_lease(&view.prefix, &view.grantee, view.hours, &view.scope, &view.digest))?;
+    if json { print_json(&json!(leases)); } else {
+        let Some(first) = leases.first() else { bail!("the daemon returned no leases") };
+        let sc = if first.scope.is_empty() { String::new() } else { format!(" [{}]", first.scope.label()) };
+        println!("leased {} secret{} in folder {}/ to {}{sc} until {} ({})", leases.len(), if leases.len() == 1 { "" } else { "s" }, view.prefix, first.info.to_label, when(first.info.expires), dur(first.info.remaining));
+        println!("Secrets that you add later are not covered. Run the command again for them.");
         println!("See it with: karambit lease ls");
     }
     Ok(())
@@ -1911,7 +1951,7 @@ fn cmd_request(v: &Karambit, args: RequestArgs, json: bool) -> Result<ExitCode> 
         None => {
             if args.names.is_empty() { bail!("name at least one secret, or use `karambit request ls`"); }
             let cmds = karambit_core::lease::command_bindings(&args.only, &args.script, &std::env::current_dir()?)?;
-            let scope = karambit_core::daemon::Scope { cwd: args.cwd, cmds, max_uses: args.uses };
+            let scope = karambit_core::daemon::Scope { cwd: args.cwd, cmds, max_uses: args.uses, ..Default::default() };
             let mut a = request_call(v.access_request(&args.names, args.hours, &scope))?;
             let (id, names, remaining) = (a["id"].as_str().unwrap_or_default().to_string(), answer_names(&a), a["remaining"].as_u64().unwrap_or(600));
             let label = a["scope_label"].as_str().unwrap_or("");
@@ -2390,6 +2430,41 @@ mod tests {
         assert_eq!(script_path(&command(&["curl", &file]), Some("/usr/bin/curl")), None);
         assert_eq!(script_path(&command(&["node", "/nonexistent/x.js"]), Some("/usr/bin/node")), None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn lease_grant_takes_several_cwd_flags() {
+        let cwds = |args: &[&str]| match Cli::try_parse_from([&["karambit", "lease", "grant"], args].concat()).map(|c| c.cmd) {
+            Ok(Cmd::Lease { cmd: LeaseCmd::Grant { cwd, .. } }) => cwd,
+            _ => unreachable!(),
+        };
+        assert_eq!(cwds(&["a/b", "--cwd", "/x", "--cwd", "/y"]), vec!["/x".to_string(), "/y".into()]);
+        assert_eq!(cwds(&["a/b", "--cwd", "/x"]), vec!["/x".to_string()]);
+        assert!(cwds(&["a/b"]).is_empty());
+        // A path may hold a comma: it stays one value.
+        assert_eq!(cwds(&["a/b", "--cwd", "/x,y"]), vec!["/x,y".to_string()]);
+        assert_eq!(cwds(&["--portal", "main", "--cwd", "/x", "--cwd", "/y"]), vec!["/x".to_string(), "/y".into()]);
+        // An access request still takes one folder.
+        assert!(Cli::try_parse_from(["karambit", "request", "a/b", "--cwd", "x", "--cwd", "y"]).is_err());
+    }
+
+    #[test]
+    fn lease_grant_folder_flag() {
+        let parse = |args: &[&str]| Cli::try_parse_from([&["karambit", "lease", "grant"], args].concat());
+        let ok = parse(&["--folder", "proj", "--to", "claude", "--hours", "2", "--cwd", "/x", "--cwd", "/y"]).unwrap();
+        match &ok.cmd {
+            Cmd::Lease { cmd: LeaseCmd::Grant { folder, patterns, portal, hours, to, cwd, .. } } => {
+                assert_eq!((folder.as_deref(), patterns.is_empty(), portal.is_none(), *hours, to.as_str()), (Some("proj"), true, true, 2.0, "claude"));
+                assert_eq!(*cwd, vec!["/x".to_string(), "/y".into()]);
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(command_verb(&ok.cmd), Some(Verb::LeaseGrant));
+        // A folder is instead of names, instead of a portal, and has no account filter.
+        assert!(parse(&["--folder", "proj", "a/b"]).is_err());
+        assert!(parse(&["--folder", "proj", "--portal", "main"]).is_err());
+        assert!(parse(&["--folder", "proj", "--account", "111111111111"]).is_err());
+        assert!(parse(&["--account", "111111111111"]).is_err());
     }
 
     #[test]

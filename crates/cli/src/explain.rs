@@ -248,7 +248,7 @@ fn lease_fits(lease: &LeaseView, caller: &Caller, cwd: &str, program: Option<&st
     };
     let used_up = lease.scope.max_uses.is_some_and(|m| lease.uses >= m);
     // Same rule as the daemon's `under`.
-    let folder = lease.scope.cwd.as_ref().is_none_or(|root| cwd == root || cwd.starts_with(&format!("{root}/")));
+    let folder = lease.scope.allows_dir(cwd);
     // Program scope: the daemon refuses legacy name-only bindings and compares the
     // canonical path + hash; here only the path. Unknown program: assume it may fit.
     let cmd = lease.scope.cmds.is_empty() || program.is_none_or(|p| lease.scope.cmds.iter().any(|b| match b {
