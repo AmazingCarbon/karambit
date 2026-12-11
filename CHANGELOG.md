@@ -22,6 +22,12 @@ All notable changes to Karambit are listed here. The format follows
   and limits that the daemon reads. One Touch ID approves a lease for that agent session, and a request ends
   after 10 minutes. The agent cannot add text and the helper does not change. An agent chooses when a request
   appears, so read the list before you approve.
+- Portal-wide temporary access: `karambit lease grant --portal NAME [--account ID[,ID...]]` gives a grantee
+  leases on every non-public profile of a signed-in AWS SSO portal, including Only me profiles, with one Touch ID.
+  It is a snapshot: profiles that you add or import later are not covered. The CLI and the app list the profiles
+  before the prompt. When the names do not fit the prompt, the daemon builds a summary from counts and its own
+  records, so read the list first. All or nothing: if one profile cannot get the lease, none does. The app
+  has a **Temporary access** button on a signed-in portal. The helper does not change.
 - `install.sh` signs the binaries with the hardened runtime (ad-hoc). A same-user debugger can't attach to the
   daemon, and `DYLD_*` injection is ignored.
 - `karambit mv OLD NEW` renames a secret, and `karambit mv OLD/ NEW/` moves a folder. Value, access

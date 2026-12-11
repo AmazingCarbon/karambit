@@ -556,15 +556,38 @@ async fn yolo_list() -> R<Value> {
     Ok(json!(folders))
 }
 
-#[tauri::command]
-async fn lease_grant(names: Vec<String>, to: String, hours: f64, cwd: Option<String>, cmds: Option<Vec<String>>, max_uses: Option<u32>) -> R<Value> {
-    let g = karambit_core::lease::Grantee::parse(&to).map_err(e)?;
-    let scope = karambit_core::daemon::Scope {
+/// The limits of a temporary access request, trimmed. Empty folder, program and zero-use values mean "no limit".
+fn lease_scope(cwd: Option<String>, cmds: Option<Vec<String>>, max_uses: Option<u32>) -> karambit_core::daemon::Scope {
+    karambit_core::daemon::Scope {
         cwd: cwd.map(|c| c.trim().to_string()).filter(|c| !c.is_empty()),
         cmds: cmds.unwrap_or_default().into_iter().map(|c| c.trim().to_string()).filter(|c| !c.is_empty()).map(Into::into).collect(),
         max_uses: max_uses.filter(|n| *n > 0),
-    };
+    }
+}
+
+#[tauri::command]
+async fn lease_grant(names: Vec<String>, to: String, hours: f64, cwd: Option<String>, cmds: Option<Vec<String>>, max_uses: Option<u32>) -> R<Value> {
+    let g = karambit_core::lease::Grantee::parse(&to).map_err(e)?;
+    let scope = lease_scope(cwd, cmds, max_uses);
     Ok(json!(karambit()?.grant_lease(&names, &g, hours, &scope).map_err(e)?))
+}
+
+/// What a portal grant covers, as the daemon resolves it now. No prompt, no change.
+#[tauri::command]
+async fn portal_grant_preview(portal: String, accounts: Option<Vec<String>>, to: String, hours: f64, cwd: Option<String>, cmds: Option<Vec<String>>, max_uses: Option<u32>) -> R<Value> {
+    let g = karambit_core::lease::Grantee::parse(&to).map_err(e)?;
+    let scope = lease_scope(cwd, cmds, max_uses);
+    Ok(json!(karambit()?.portal_grant_preview(&portal, &accounts.unwrap_or_default(), &g, hours, &scope).map_err(e)?))
+}
+
+/// Temporary access to every non-public profile of a signed-in AWS portal. The daemon asks for Touch ID;
+/// nothing in the page can grant without that prompt. `digest` is the preview the user read.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn portal_grant(portal: String, accounts: Option<Vec<String>>, to: String, hours: f64, cwd: Option<String>, cmds: Option<Vec<String>>, max_uses: Option<u32>, digest: String) -> R<Value> {
+    let g = karambit_core::lease::Grantee::parse(&to).map_err(e)?;
+    let scope = lease_scope(cwd, cmds, max_uses);
+    Ok(json!(karambit()?.grant_portal_lease(&portal, &accounts.unwrap_or_default(), &g, hours, &scope, &digest).map_err(e)?))
 }
 
 #[tauri::command]
@@ -691,7 +714,7 @@ fn main() {
         .manage(Paper::default())
         .invoke_handler(tauri::generate_handler![
             status, status_full, doctor, aws_whoami, policy_explain, profile_preview, profile_trust, profile_list, init, list, add, block_agents, paper_new, paper_confirm, paper_cancel, backup_verify, paper_check_row, recover, set_policy, rename, remove, copy_secret, audit, get_config, set_config, agents_discover, aws_add, aws_show,
-            yolo_start, yolo_end, yolo_list, lease_grant, lease_revoke, lease_revoke_all, access_requests, access_request_decide, activity, public_values, keys_upgrade, aws_add_sso, sso_discover, aws_import_sso, sso_status, sso_logout, sso_portal_add,
+            yolo_start, yolo_end, yolo_list, lease_grant, portal_grant_preview, portal_grant, lease_revoke, lease_revoke_all, access_requests, access_request_decide, activity, public_values, keys_upgrade, aws_add_sso, sso_discover, aws_import_sso, sso_status, sso_logout, sso_portal_add,
             sso_portal_remove, sso_portal_limit, sso_login, sso_login_cancel, sso_open_browser,
             source_kinds, source_list, source_add, source_retarget, source_remove, classify_reference
         ])

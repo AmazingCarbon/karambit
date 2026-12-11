@@ -141,6 +141,8 @@ Policy rules:
 ```sh
 karambit lease grant 'deploy/*' --hours 3 --to pi --cwd ~/code/myapp --cmd curl --max-uses 50
 karambit lease grant 'deploy/*' --to pi --cmd /opt/homebrew/bin/node --script ./deploy.js   # interpreter + script
+karambit lease grant --portal main --to pi --hours 2 --cwd ~/code/myapp       # every profile of an AWS SSO portal
+karambit lease grant --portal main --account 111111111111,222222222222 --to pi   # only these accounts
 karambit lease ls ; karambit lease revoke 'deploy/*' ; karambit lease revoke 'deploy/*' --to pi
 karambit daemon status ; karambit daemon stop      # stop = every lease ends
 ```
@@ -184,6 +186,39 @@ karambit daemon status ; karambit daemon stop      # stop = every lease ends
   random bearer token, closed on exit). No AWS keys in the child's environment.
 - The SE helper binary is pinned by SHA-256; after a reinstall run `karambit helper pin` (install.sh does it).
 
+
+### A whole AWS portal
+
+`lease grant --portal NAME` gives one grantee temporary access to every profile of a signed-in AWS SSO portal,
+with one Touch ID. `--portal` cannot be used with secret names. `--account` needs `--portal`: repeat it or
+separate 12-digit account ids with commas.
+
+- **What it covers.** Every profile at any access level except Public, including Only me · Touch ID profiles.
+  With `--account`, only the profiles in those accounts. Public profiles are skipped and named "not included".
+  Human-only like `lease grant`: agent and SSH callers are refused in the CLI and the daemon.
+- **Signed in, and a snapshot.** If the portal is signed out, the command is refused and says how to sign in
+  (`karambit login NAME`, or the app). The daemon builds the list from its own sign-in records: the caller sends
+  the portal name and account ids, never profile names. A profile that you add or import later is not covered:
+  run the command again.
+- **List before the prompt.** The CLI prints the portal, the profiles with account id, role and access level,
+  the Public profiles that are not included, the grantee, hours, limits, end time and the Touch ID text.
+  `--json` prints the same data before the prompt and the leases after it.
+- **One prompt.** It is the lease grant prompt: `N secrets: a, b, c`. If the names do not fit the 120-character
+  field, the daemon writes a summary instead of refusing: `N profiles in portal NAME`, or with `--account`
+  `N profiles in portal NAME, accounts ID, ID` (`N profiles in K accounts of portal NAME` if the ids do not fit).
+  The prompt then does not list the profiles: read the list in the CLI or the app before you approve.
+- **All or nothing.** If one covered profile cannot get the lease (not in the vault, its access level changed
+  since sign-in, or 8 temporary accesses already), nothing is given and the message names each one. With
+  `--account`, a problem outside the chosen accounts does not block the grant. If the list, a level or a limit
+  changes before the approval, the grant is refused before the prompt ("changed since the list was shown"). If
+  the portal signs out, signs in again or changes its profiles while the prompt is open, no lease is given.
+- **Result.** Each profile has an ordinary lease: it shows in `lease ls`, ends like any lease and counts toward the 8
+  of its secret. The limits apply to each profile on its own (`--max-uses` too).
+  A lease adds nothing for an Agents · no prompt profile: agents can already use it. The audit log records one
+  `portal-grant` event with the portal, grantee, hours, limits and profile names. A daemon older than the
+  command does not know the request: the CLI says so and how to restart it.
+- **App.** **Temporary access**, next to **Import roles** and **Sign out** on a signed-in portal in the AWS view,
+  opens a dialog with the same steps. It always covers the whole portal: it has no account choice.
 
 ### Access requests
 

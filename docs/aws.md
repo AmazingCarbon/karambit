@@ -112,6 +112,22 @@ karambit sso portal limit main 8h          # sign out 8 h after each sign-in (90
   one-click sign-in when a portal with profiles is signed out, and says why when the sign-in ended
   by itself.
 
+## Temporary access for a whole portal
+
+To give an agent temporary access to every profile of a portal with one Touch ID, sign in first
+(`karambit login main`). Then run:
+
+```sh
+karambit lease grant --portal main --to claude --hours 2 --cwd ~/code/myapp
+karambit lease grant --portal main --account 111111111111,222222222222 --to claude    # only these accounts
+```
+
+The grant covers all profiles of the portal except Public ones, including Only me + Touch ID profiles. It is a
+snapshot: a profile that you add or import later is not covered, so run the command again. The CLI prints the
+profiles before the Touch ID prompt, and the app shows them in **Temporary access** on a signed-in portal.
+Read that list: for a long list the prompt shows only a count and the portal name. See
+[a whole AWS portal](reference.md#a-whole-aws-portal).
+
 ## Import every account/role from a portal
 
 After `karambit login main`, preview and import all assigned roles:

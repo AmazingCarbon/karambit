@@ -89,7 +89,7 @@ const CMD_FAIL_TITLE = {
   add: "Couldn't save the secret", remove: "Couldn't delete", set_policy: "Couldn't change access", block_agents: "Couldn't change agent blocking", recover: "Couldn't restore", policy_explain: "Couldn't check the rules",
   set_config: "Couldn't save a setting", copy_secret: "Couldn't copy", keys_upgrade: "Couldn't add the agent key",
   yolo_start: "Couldn't start YOLO", yolo_end: "Couldn't end YOLO",
-  lease_grant: "Couldn't give temporary access", lease_revoke: "Couldn't end temporary access", lease_revoke_all: "Couldn't end temporary access",
+  lease_grant: "Couldn't give temporary access", portal_grant: "Couldn't give temporary access", lease_revoke: "Couldn't end temporary access", lease_revoke_all: "Couldn't end temporary access",
   aws_add: "Couldn't save the AWS profile", aws_add_sso: "Couldn't save the AWS profile", aws_show: "Couldn't read the AWS profile",
   sso_portal_add: "Couldn't add the AWS portal", sso_portal_remove: "Couldn't remove the AWS portal", sso_logout: "Couldn't sign out",
   sso_portal_limit: "Couldn't change the sign-in limit", init: "Couldn't set up Karambit",
@@ -1300,7 +1300,7 @@ function whoLabel(ev) {
 
 const ACTION_LABEL = {
   run: "Used", get: "Revealed", copy: "Copied", view: "Viewed (public)", add: "Saved", policy: "Access changed", rm: "Deleted", rename: "Renamed",
-  lease: "Temporary access given", revoke: "Temporary access ended", "lease-ended": "Temporary access ended (access changed)",
+  lease: "Temporary access given", "portal-grant": "Temporary access given (whole portal)", revoke: "Temporary access ended", "lease-ended": "Temporary access ended (access changed)",
   "yolo-start": "YOLO started", "yolo-end": "YOLO ended", "yolo-expired": "YOLO expired", "yolo-used": "Used through YOLO",
   "lease-used-up": "Temporary access used up", "lease-expired": "Temporary access expired", "aws-describe": "AWS profile details read",
   "backup-rotate": "Backup re-made", recover: "Recovered", config: "Settings changed", init: "Set up", "keys-upgrade": "Agent key added",
@@ -1310,7 +1310,7 @@ const ACTION_LABEL = {
 
 // Refused events headline the attempted verb, not the success label.
 const REFUSED_VERB = { get: "reveal", run: "use", copy: "copy", view: "view", add: "save", policy: "access change", rm: "delete",
-  lease: "temporary access", revoke: "end temporary access", "aws-describe": "AWS details", "sso-login": "AWS sign-in", config: "settings change" };
+  lease: "temporary access", "portal-grant": "temporary access (whole portal)", revoke: "end temporary access", "aws-describe": "AWS details", "sso-login": "AWS sign-in", config: "settings change" };
 function actionLabel(ev) {
   if (ev.ok === false) return `Refused: ${REFUSED_VERB[ev.action] || ev.action}`;
   return ACTION_LABEL[ev.action] || ev.action;
@@ -1325,7 +1325,7 @@ function relUntil(ts) {
 function eventSummary(ev) {
   const d = ev.detail || {};
   if (ev.action === "run" && d.context) return d.context;
-  if (ev.action === "lease") { const l = scopeLabel(d.scope); return `to ${d.to || "?"} for ${d.hours}h · ${d.expires > Date.now() / 1000 ? "until" : "ended"} ${relUntil(d.expires)}${l ? " · " + l : ""}`; }
+  if (ev.action === "lease" || ev.action === "portal-grant") { const l = scopeLabel(d.scope); return `${ev.action === "portal-grant" ? `portal ${d.portal || "?"} · ` : ""}to ${d.to || "?"} for ${d.hours}h · ${d.expires > Date.now() / 1000 ? "until" : "ended"} ${relUntil(d.expires)}${l ? " · " + l : ""}`; }
   if (ev.action.startsWith("yolo-")) return `${d.folder || "?"}/ · ${d.grantee ? granteeName(d.grantee) : "?"}${d.why ? ` · ${d.why}` : ""}`;
   if (ev.action === "lease-ended") return d.why || "";
   if (ev.action === "revoke" || ev.action === "lease-expired" || ev.action === "lease-used-up") return d.to ? `for ${d.to}` : "";
@@ -2193,6 +2193,11 @@ function awsTree(profiles, shown, hits, signedOut) {
     const p = cur.p;
     head.append(el("span", { class: "aws-pane-state small muted", textContent: p.logged_in ? (p.renew_error ? "Can't renew · retrying" : portalUntil(p)) : "" }));
     if (p.logged_in) {
+      if (!portalGrantUnsupported) {
+        const tmp = el("button", { type: "button", class: "btn sm", textContent: "Temporary access", "aria-label": `Give temporary access to every profile of ${p.portal}` });
+        tmp.addEventListener("click", () => openPortalGrant(p.portal, tmp));
+        head.append(tmp);
+      }
       const imp = el("button", { type: "button", class: "btn sm", textContent: "Import roles", "aria-label": `Import all roles from ${p.portal}` });
       imp.addEventListener("click", () => openSsoImport(p.portal, imp));
       const so = el("button", { type: "button", class: "btn sm", textContent: "Sign out", "aria-label": `Sign out of AWS portal ${p.portal}` });
@@ -2298,6 +2303,126 @@ async function openSsoImport(portal, trigger) {
   document.body.append(dlg); openDialog(dlg);
   dlg.querySelector(".dialog-back").hidden = false;
   filter.focus();
+}
+
+// Set when the running daemon answers a portal grant with "bad request": it is older than this app.
+let portalGrantUnsupported = false;
+
+// Temporary access to every non-public profile of one portal. Step 1 reads the limits, step 2 shows
+// the list the daemon resolved and asks to confirm; the daemon then asks for Touch ID.
+async function openPortalGrant(portal, trigger) {
+  const dlg = el("dialog", { class: "sso-import-dialog", "aria-labelledby": "portal-grant-title" });
+  const agent = el("select", { id: "portal-grant-to" }, el("option", { value: "any", textContent: "Any agent" }),
+    ...["pi", "claude", "codex", "kiro", "cursor"].map((k) => el("option", { value: k, textContent: `Any ${k} agent`, selected: k === "claude" })));
+  const hours = el("select", { id: "portal-grant-hours" }, ...[["1", "1 hour"], ["2", "2 hours"], ["3", "3 hours"], ["8", "8 hours"], ["24", "24 hours"], ["72", "3 days"]]
+    .map(([v, t]) => el("option", { value: v, textContent: t, selected: v === "2" })));
+  const folder = el("input", { id: "portal-grant-cwd", autocomplete: "off", spellcheck: false, placeholder: "Any folder (or absolute path)" });
+  const programs = el("input", { id: "portal-grant-cmds", autocomplete: "off", spellcheck: false, placeholder: "Absolute paths, comma-separated" });
+  const uses = el("input", { id: "portal-grant-uses", type: "number", min: "1", max: "10000", placeholder: "unlimited" });
+  const error1 = el("p", { class: "form-error", role: "alert" });
+  const error2 = el("p", { class: "form-error", role: "alert" });
+  const show = el("button", { type: "button", class: "btn primary", textContent: "Show profiles" });
+  const step1 = el("div", {},
+    el("label", { class: "lbl", htmlFor: "portal-grant-to", textContent: "Agent" }), agent,
+    el("label", { class: "lbl", htmlFor: "portal-grant-hours", textContent: "Duration" }), hours,
+    el("label", { class: "lbl", htmlFor: "portal-grant-cwd", textContent: "Only in folder" }), folder,
+    el("details", { class: "lease-limits" }, el("summary", { textContent: "More limits" }),
+      el("div", { class: "limit-grid" },
+        el("label", { htmlFor: "portal-grant-cmds", textContent: "Only for programs" }), programs,
+        el("label", { htmlFor: "portal-grant-uses", textContent: "Max uses per profile" }), uses)),
+    el("p", { class: "hint", textContent: "Gives the chosen agent temporary access to every profile of this portal except Public ones, including Only me profiles. It covers the profiles that are in the portal now. Profiles that you add or import later are not included." }),
+    error1, el("div", { class: "actions" }, show));
+  const step2 = el("div", { hidden: true });
+  const back = el("button", { type: "button", class: "btn", textContent: "Back" });
+  const approve = el("button", { type: "button", class: "btn primary", textContent: "Give access · Touch ID" });
+  let busy = false, args = null, view = null;
+  const setBusy = (on) => {
+    busy = on;
+    dlg.querySelectorAll("button, input, select").forEach((n) => { n.disabled = on; });
+  };
+  // "bad request": the running daemon does not know portal grants. Hide the button for good.
+  const fail = (box, err) => {
+    const text = String(err instanceof Error ? err.message : err);
+    if (text.startsWith("bad request")) {
+      portalGrantUnsupported = true;
+      box.textContent = "The running Karambit daemon is older than this app. Restart Karambit, then try again.";
+      renderAwsPage();
+    } else box.textContent = text;
+  };
+  dlg.addEventListener("cancel", (e) => { if (busy) e.preventDefault(); });
+
+  // Step 2 is drawn from the daemon's answer only, never from the form.
+  const drawPreview = (v) => {
+    const text = (x) => typeof x === "string";
+    if (!v || typeof v !== "object" || !Array.isArray(v.profiles) || !v.profiles.length || !text(v.digest) || !v.digest
+      || !text(v.portal) || !text(v.prompt) || typeof v.names_in_prompt !== "boolean" || !text(v.grantee_label) || !text(v.scope_label)
+      || !Number.isFinite(Number(v.hours)) || !Number.isFinite(Number(v.expires))
+      || !Array.isArray(v.skipped_public) || !v.skipped_public.every(text)
+      || !v.profiles.every((p) => p && typeof p === "object" && text(p.name) && text(p.account) && text(p.role))) {
+      throw new Error("The daemon sent an answer this app can't read. Restart Karambit, then try again.");
+    }
+    const summaryPrompt = v.names_in_prompt === false;
+    step2.replaceChildren(
+      el("p", { textContent: `${plural(v.profiles.length, "profile")} in portal ${v.portal}` }),
+      el("div", { class: "sso-import-list" }, el("ul", { class: "request-secrets" }, ...v.profiles.map((p) => el("li", { class: "request-secret" },
+        el("span", { class: "mono", textContent: p.name }),
+        el("span", { class: "small muted", textContent: `${p.account} / ${p.role}` }),
+        levelBadge({ name: p.name, tier: p.tier, agent_allowed: p.agent_allowed, public: false }))))),
+      v.skipped_public.length ? el("p", { class: "small muted", textContent: `Not included (Public, no access is needed): ${v.skipped_public.join(", ")}` }) : null,
+      el("p", { class: "small", textContent: `For ${v.grantee_label} · ${hoursLabel(Number(v.hours))} · ${v.scope_label ? "Limits: " + v.scope_label : "No limits"} · ${endsAt(Number(v.expires))}` }),
+      el("p", { class: "small muted", textContent: "A snapshot: profiles that you add or import later are not included." }),
+      summaryPrompt ? el("p", { class: "small", textContent: "The Touch ID prompt does not list the names. Read this list before you approve." }) : null,
+      el("p", { class: "muted small", textContent: `Touch ID will show: “${v.prompt}” for “${v.grantee_label}”` }),
+      error2, el("div", { class: "actions" }, back, approve));
+  };
+
+  show.onclick = async () => {
+    if (!uses.reportValidity()) return;
+    error1.textContent = "";
+    const next = { portal, to: agent.value, hours: Number(hours.value), cwd: folder.value.trim() || null,
+      cmds: programs.value.split(",").map((x) => x.trim()).filter(Boolean), maxUses: Number(uses.value) || null };
+    show.disabled = true;
+    try {
+      const answer = await invoke("portal_grant_preview", next);
+      drawPreview(answer);
+      args = next; view = answer;
+    } catch (err) {
+      fail(error1, err);
+      return;
+    } finally { show.disabled = false; }
+    error2.textContent = "";
+    step1.hidden = true; step2.hidden = false;
+    back.focus();
+  };
+  back.onclick = () => {
+    error1.textContent = "";
+    step2.hidden = true; step1.hidden = false;
+    show.focus();
+  };
+  approve.onclick = async () => {
+    error2.textContent = "";
+    // The grant changes lease state: stop a running metadata poll from overwriting it.
+    invalidateSecretMetadata();
+    setBusy(true);
+    let r;
+    try {
+      r = await call("portal_grant", { ...args, digest: view.digest }, approve);
+    } catch (err) {
+      fail(error2, err);
+      return;
+    } finally { setBusy(false); }
+    const first = Array.isArray(r) && r[0] && typeof r[0] === "object" ? r[0] : null;
+    toast(first ? `Temporary access to ${plural(r.length, "profile")} of ${portal} for ${first.to_label}: ${durShort(first.remaining)}` : `Temporary access given for ${portal}`);
+    dlg.close();
+    try { await loadSecrets(); } catch { /* call() already showed the error */ }
+    loadSsoStatus();
+  };
+
+  const close = el("button", { type: "button", class: "ibtn dialog-close", "aria-label": "Close temporary access", onclick: () => dismissDialog(dlg) }, icon(ICON_CLOSE));
+  dlg.append(close, el("h2", { id: "portal-grant-title", textContent: `Temporary access · ${portal}` }), step1, step2);
+  dlg.addEventListener("close", () => dlg.remove(), { once: true });
+  document.body.append(dlg); openDialog(dlg);
+  agent.focus();
 }
 
 // "Stay signed in for": a per-portal cap on how long one sign-in lasts. Shorter applies

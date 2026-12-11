@@ -239,6 +239,18 @@ Other limits, same source, all open in release 0.1.0:
   approval fatigue; for a long list Touch ID shows only a count and the id, so the list in the app or CLI is
   the only place to read it; a caller that evades agent detection is not affected by the fence, as everywhere
   else; released values cannot be recalled; the agent can ask again within the rate limit.
+- **A portal grant gives one grantee many AWS roles on one Touch ID.** `lease grant --portal NAME` gives the
+  chosen grantee, inside the chosen limits and time, the use of every non-public profile of a signed-in SSO
+  portal (or of the chosen `--account` accounts), including **Only me + Touch ID** profiles. The daemon resolves
+  the profile list from its own sign-in records for the portal: the caller sends only the portal name and
+  account ids, and cannot put its own names under a portal summary. The grant is a snapshot, all or nothing, and
+  refused before the prompt if the list, a level or a limit changed since the list was shown
+  (`daemon.rs:portal_grant_plan`, `daemon.rs:portal_grant`). Granting is human-only (`fence::Verb::LeaseGrant`).
+  Like the other SSO levels, the enforcement is a daemon check, not Secure Enclave-enforced (limit #12). Limits that
+  remain: when the names do not fit the prompt field, Touch ID shows only a count, the portal name and maybe
+  account ids, so the names are visible only in the CLI or app list, which you must read; released role
+  credentials cannot be recalled. Use a short time, `--to` one agent or session, `--cwd` and `--cmd`, and
+  `--account`. End it with End in the app, `lease revoke` or `block --all`.
 - **Lease and SSO state live in daemon RAM.** This is good for persistence (nothing on disk)
   but the daemon is a same-user process (`daemon.rs`, peer identity via `LOCAL_PEERTOKEN`).
 - **Ad-hoc signed, not notarized.** There is no code-signature check on callers. `install.sh`

@@ -93,6 +93,10 @@ Karambit. Use a Touch ID access level for important secrets.
   `karambit request approve ID`. You approve with one Touch ID. The access is for that agent session
   only. The request expires after 10 minutes. The agent chooses when a request appears, so read the
   list before you approve. See [access requests](docs/reference.md#access-requests).
+- **A whole AWS portal.** `karambit lease grant --portal NAME` gives the chosen agent temporary access to
+  every non-public profile of a signed-in SSO portal with one Touch ID, including Only me profiles. Add
+  `--account ID` for some accounts. It covers the profiles that exist now.
+  See [a whole AWS portal](docs/reference.md#a-whole-aws-portal).
 - **YOLO for a folder.** One Touch ID gives the chosen agent temporary access to non-public keys
   below a folder, including Only me keys. It also covers keys added or moved there later through
   Karambit. Stored access levels and output redaction stay unchanged. YOLO ends on expiry, End,
@@ -108,6 +112,7 @@ These rules depend on agent detection, which is not a guarantee. See [Security a
 The same vault as the CLI, with secrets masked. The screenshot above uses sample data.
 
 - **Temporary access.** One row per agent, each with its own End button. Up to 8 agents per secret.
+- **Temporary access for an AWS portal.** In the AWS view, give an agent access to every profile of a signed-in portal.
 - **YOLO for a folder.** Approve temporary access with Touch ID. See when it is active and end it from the app.
 - **Block all agents.** Refuse new agent requests until you unblock. This does not stop running programs
   or take back secrets they already have.
