@@ -63,6 +63,12 @@ All notable changes to Karambit are listed here. The format follows
   own Sign in, Sign out and Import roles buttons and a single signed-out note.
 - App: an AWS profile's details and its test result show the stored account name next to the account
   number. Action labels no longer end in an ellipsis.
+- App: one **Give access** dialog gives temporary access to one secret, to selected profiles of an AWS portal,
+  or to selected secrets of a folder. A picker with a filter, **Select all** and one check box for each AWS
+  account or subfolder replaces the whole-portal dialog; the portal button is now **Give access**. A Review
+  step shows the exact list, from the daemon when it resolves the grant, before the one Touch ID prompt. A
+  grant can have up to 8 folder limits. Grant errors show in the dialog. End all asks first. The Status page
+  groups temporary access by agent and by grant, with **End all** for one agent.
 
 ## [0.1.0] - 2026-10-29
 
