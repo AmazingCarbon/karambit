@@ -77,7 +77,7 @@ function fixture({ initial = [], list = null, active = true, hidden = false } = 
       if (!props.detail) return [];
       return props.detail.kind === "secret"
         ? props.secrets.filter((s) => s.name === props.detail.name)
-        : props.secrets.filter((s) => s.name.startsWith(props.detail.name + "/"));
+        : props.secrets.filter((s) => s.name.startsWith(props.detail.name + "/") && props.detail.picked.has(s.name));
     },
     fetchPublicValues: () => { renders.publicReads = (renders.publicReads || 0) + 1; },
     fetchAwsMeta: () => { renders.awsReads = (renders.awsReads || 0) + 1; },
@@ -168,6 +168,21 @@ test("open detail metadata refresh is metadata-only and keeps drafts", async () 
   f.nodes.get("detail-dialog").open = true;
   await f.run("requestSecretMetadata()");
   assert.equal(JSON.stringify(f.renders.detail), JSON.stringify([{ metadataOnly: true }]));
+});
+
+test("an open set is redrawn when a secret in its folder changes, and not when one outside it changes", async () => {
+  const initial = [secret("stripe/a"), secret("stripe/b"), secret("other/x")];
+  const run = async (changed) => {
+    const f = fixture({ initial, list: () => initial.map((s) => (s.name === changed ? { ...s, updated: 99 } : s)) });
+    f.props.detail = { kind: "set", scope: "folder", name: "stripe", picked: new Set(["stripe/a"]), all: false };
+    f.nodes.get("detail-dialog").open = true;
+    await f.run("requestSecretMetadata()");
+    return JSON.stringify(f.renders.detail);
+  };
+  // stripe/b is in the folder but not picked: the set still redraws, because the picker lists it.
+  assert.equal(await run("stripe/b"), JSON.stringify([{ metadataOnly: true }]));
+  assert.equal(await run("stripe/a"), JSON.stringify([{ metadataOnly: true }]));
+  assert.equal(await run("other/x"), JSON.stringify([]));
 });
 
 test("concurrent refreshes single-flight and coalesce one pending rerun", async () => {
@@ -422,7 +437,7 @@ function detailFixture(targets = [{ name: "stripe/key", tier: "bio", agent_allow
       activeElement: null,
       body: {},
     },
-    detail: { kind: "secret", name: "stripe/key" },
+    detail: { kind: "secret", name: "stripe/key" }, grantBusy: false,
     detailTargets: () => targets,
     accessOf: () => "agents-touch", accessLevel: () => ({ label: "Agents · Touch ID" }),
     accessDetail: () => "Stored access", yoloOverride: () => "",

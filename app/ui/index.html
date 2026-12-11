@@ -355,19 +355,32 @@
         <div class="cmd-copy"><code id="aws-detail-cmd"></code><button type="button" class="ibtn" id="aws-detail-copy" aria-label="Copy command" title="Copy command"></button></div>
       </div>
 
-      <div id="lease-active" hidden>
-        <div class="sh2"><h3 class="sec">Temporary access</h3><span class="hint sh-end" id="lease-count" role="status"></span></div>
+      <div id="grant-choose">
+      <details id="lease-active" class="disc lease-holders" hidden>
+        <summary><span>Current temporary access</span><span class="hint" id="lease-count" role="status"></span></summary>
         <div class="card lrows" id="lease-rows"></div>
-      </div>
+        <p id="lease-end-all-note" class="hint" hidden></p>
+        <div class="actions"><button type="button" class="btn danger-ghost" id="lease-end-all" hidden>End all</button></div>
+      </details>
       <div id="lease-form">
         <h3 class="sec" id="lease-form-title">Give access</h3>
         <div class="lease-controls lease-sentence">
           <span class="lease-pair"><span>Let</span><label class="sr-only" for="lease-to">Agent or session</label><select id="lease-to"></select></span>
           <span class="lease-pair"><span>use</span><strong id="lease-target-name" class="mono"></strong></span>
-          <span class="lease-pair"><span>for</span><label class="sr-only" for="lease-hours">Duration</label><select id="lease-hours">
-            <option value="1">1 hour</option><option value="2" selected>2 hours</option><option value="3">3 hours</option><option value="8">8 hours</option><option value="24">24 hours</option><option value="72">3 days</option>
-          </select></span>
-          <span class="lease-pair lease-pair-fill"><label for="lease-cwd">only in</label><input id="lease-cwd" autocomplete="off" spellcheck="false" placeholder="Any folder (or absolute path)"></span>
+          <div id="grant-picker" class="grant-picker" hidden>
+            <div class="grant-picker-bar">
+              <label class="sr-only" for="grant-filter">Filter the list</label><input id="grant-filter" type="search" autocomplete="off" spellcheck="false" placeholder="Filter by account, role or name">
+              <label class="grant-all"><input type="checkbox" id="grant-all"><span id="grant-all-text">Select all</span></label>
+            </div>
+            <p id="grant-count" class="hint" role="status"></p>
+            <div id="grant-note" class="grant-note" hidden></div>
+            <div id="grant-list" class="grant-list" role="group" aria-label="Items to select"></div>
+          </div>
+          <span class="lease-pair"><span>for</span><label class="sr-only" for="lease-hours">Duration</label><select id="lease-hours"></select></span>
+          <span class="lease-pair lease-pair-fill"><label for="lease-cwd">only in</label><input id="lease-cwd" autocomplete="off" spellcheck="false" placeholder="Any folder (or an absolute path)"></span>
+          <span id="lease-cwd-more" class="lease-cwd-more"></span><button type="button" class="btn sm" id="lease-cwd-add">Add folder</button>
+          <p id="lease-cwd-hint" class="hint lease-cwd-hint" hidden>Long folder paths may not fit one Touch ID prompt.</p>
+          <p id="lease-cwd-error" class="form-error lease-cwd-error" role="alert"></p>
         </div>
         <details class="lease-limits">
           <summary>More limits: programs, number of uses</summary>
@@ -378,10 +391,11 @@
         <p id="lease-help" class="banner warn lease-help"></p>
         <p class="hint"><span id="lease-touch-note">Touch ID is asked once to confirm. </span>Ends early on revocation, relevant access or value changes, deletion, or daemon restart. Agent access does not end on screen lock.</p>
         <button type="button" class="btn lease-require-touch" id="lease-require-touch" hidden>Require Touch ID instead</button>
-        <p id="lease-end-all-note" class="hint" hidden></p>
-        <div class="actions"><button type="button" class="btn danger-ghost" id="lease-end-all" hidden>End all</button><button type="button" class="btn primary" id="lease-grant">Give access</button></div>
+        <p id="lease-error" class="form-error" role="alert"></p>
+        <div class="actions"><button type="button" class="btn primary" id="lease-grant">Give access</button></div>
       </div>
 
+      <div id="detail-activity">
       <h3 class="sec">Recent activity</h3>
       <div class="card flat activity">
         <table class="list audit">
@@ -389,8 +403,17 @@
         </table>
         <div id="activity-empty" class="empty small" hidden><p>Not used yet.</p></div>
       </div>
+      </div>
+      </div>
 
-      <div class="actions">
+      <div id="grant-review" hidden>
+        <h3 class="sec" id="grant-review-title" tabindex="-1"></h3>
+        <div id="grant-review-body"></div>
+        <p id="grant-review-error" class="form-error" role="alert"></p>
+        <div class="actions"><button type="button" class="btn" id="grant-back">Back</button><button type="button" class="btn primary" id="grant-confirm">Give access · Touch ID</button></div>
+      </div>
+
+      <div class="actions" id="detail-done-row">
         <button type="button" class="btn" id="detail-close">Done</button>
       </div>
     </form>
@@ -551,9 +574,7 @@
       <div class="lease-controls lease-sentence">
         <span class="lease-pair"><span>Let</span><label class="sr-only" for="yolo-to">Agent</label><select id="yolo-to"></select></span>
         <span class="lease-pair"><span>use everything in</span><strong id="yolo-path" class="mono"></strong></span>
-        <span class="lease-pair"><span>for</span><label class="sr-only" for="yolo-hours">Duration</label><select id="yolo-hours">
-          <option value="1">1 hour</option><option value="6" selected>6 hours</option><option value="24">24 hours</option><option value="72">3 days</option><option value="168">7 days (most)</option>
-        </select></span>
+        <span class="lease-pair"><span>for</span><label class="sr-only" for="yolo-hours">Duration</label><select id="yolo-hours"></select></span>
       </div>
       <table class="yolo-table" id="yolo-table"><thead><tr><th>Key</th><th>Level</th><th>During YOLO</th></tr></thead><tbody></tbody></table>
       <p class="hint">Ends at its end time, when you click End, when you block agents, or when the Karambit daemon restarts. Never makes a key public and never turns redaction off. Agent access does not end on screen lock.</p>

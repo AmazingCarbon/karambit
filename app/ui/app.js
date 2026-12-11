@@ -89,21 +89,38 @@ const CMD_FAIL_TITLE = {
   add: "Couldn't save the secret", remove: "Couldn't delete", set_policy: "Couldn't change access", block_agents: "Couldn't change agent blocking", recover: "Couldn't restore", policy_explain: "Couldn't check the rules",
   set_config: "Couldn't save a setting", copy_secret: "Couldn't copy", keys_upgrade: "Couldn't add the agent key",
   yolo_start: "Couldn't start YOLO", yolo_end: "Couldn't end YOLO",
-  lease_grant: "Couldn't give temporary access", portal_grant: "Couldn't give temporary access", lease_revoke: "Couldn't end temporary access", lease_revoke_all: "Couldn't end temporary access",
+  lease_grant: "Couldn't give temporary access", portal_grant: "Couldn't give temporary access", folder_grant: "Couldn't give temporary access", lease_revoke: "Couldn't end temporary access", lease_revoke_all: "Couldn't end temporary access",
   aws_add: "Couldn't save the AWS profile", aws_add_sso: "Couldn't save the AWS profile", aws_show: "Couldn't read the AWS profile",
   sso_portal_add: "Couldn't add the AWS portal", sso_portal_remove: "Couldn't remove the AWS portal", sso_logout: "Couldn't sign out",
   sso_portal_limit: "Couldn't change the sign-in limit", init: "Couldn't set up Karambit",
   status_full: "Couldn't load status", profile_preview: "Couldn't read that file", profile_trust: "Couldn't trust the file", doctor: "Couldn't run the check", status: "Couldn't load", list: "Couldn't load", get_config: "Couldn't load", audit: "Couldn't load", activity: "Couldn't load",
 };
 
+// Error text for the user. The daemon says "lease"; the UI says "temporary access". Text in backticks stays as it is.
+function friendlyError(err) {
+  const text = String(err instanceof Error ? err.message : err).replace(/^Error:\s*/, ""), m = text.match(/--cwd (.+): no such directory/);
+  if (text.includes("too many secrets for one prompt")) return "The names do not fit in one Touch ID prompt. Select fewer secrets.";
+  if (text.includes("nothing to lease")) return "There is nothing to give: every selected item is Public.";
+  if (text.includes("invalid lease hours") || text.includes("lease length must be between")) return "Choose a duration of 7 days or less.";
+  if (text.includes("lease scope too long for one prompt") || text.includes("request limits too long for one prompt")) return "The limits do not fit in one Touch ID prompt. Use fewer folders or programs.";
+  if (text.includes("invalid lease scope")) return "The limits are not valid. Check the number of uses.";
+  if (m) return `This folder does not exist: ${m[1]}`;
+  if (text.includes("invalid scope directory")) return "One of the folders does not exist.";
+  if (text.includes("changed since the list was shown") || text.includes("changed during approval")) return GRANT_LIST_CHANGED;
+  return text.split(/(`[^`]*`)/).map((p) => (p.startsWith("`") ? p : p.replace(/\bleases\b/gi, "temporary accesses").replace(/\blease\b/gi, "temporary access"))).join("");
+}
+// The daemon refused a grant because the list changed after the preview. Kept after friendlyError, inside the slice that the tests load.
+const GRANT_LIST_CHANGED = "The list changed after you reviewed it. Nothing was given. Go back and review it again.";
+
 // IPC with the triggering control disabled (Touch ID prompts can take a while).
-async function call(cmd, args = {}, ctl = null) {
+// `opts.quiet` skips the toast: the caller shows the error itself.
+async function call(cmd, args = {}, ctl = null, opts = {}) {
   if (METADATA_MUTATING_COMMANDS.has(cmd)) invalidateSecretMetadata();
   if (ctl) ctl.disabled = true;
   try {
     return await invoke(cmd, args);
   } catch (err) {
-    toast(String(err), true, CMD_FAIL_TITLE[cmd]);
+    if (!opts.quiet) toast(friendlyError(err), true, CMD_FAIL_TITLE[cmd]);
     throw err;
   } finally {
     if (ctl) ctl.disabled = false;
@@ -371,7 +388,7 @@ function applySecretMetadata(list, req) {
   if (detail && $("detail-dialog").open) {
     const names = detailTargets().map((s) => s.name);
     const affected = names.length === 0 || names.some((n) => changed.has(n))
-      || (detail.kind === "folder" && [...changed].some((n) => n === detail.name || n.startsWith(detail.name + "/")));
+      || (detail.kind === "set" && [...changed].some((n) => (detail.scope === "portal" ? n.startsWith("aws/") : n.startsWith(detail.name + "/"))));
     // Metadata only: no activity read, no draft rebuild. A vanished target closes.
     if (affected) Promise.resolve(renderDetail({ metadataOnly: true })).catch(() => {});
   }
@@ -769,6 +786,19 @@ function granteeName(to) {
   return to.value;
 }
 
+// Agent types offered in every "who" select. The temporary access dialog and the YOLO dialog share these builders.
+const AGENT_KINDS = ["pi", "claude", "codex", "kiro", "cursor"];
+// [value, label] pairs: "Any agent", then one per agent type; `extra` adds types seen in use.
+const agentChoices = (extra = []) => [["any", "Any agent"], ...AGENT_KINDS.concat(extra.filter((k) => !AGENT_KINDS.includes(k))).map((k) => [k, `Any ${k} agent`])];
+// Durations in hours. 168 is the daemon's maximum (7 days).
+const LEASE_HOURS = [1, 2, 3, 8, 24, 72, 168], YOLO_HOURS = [1, 6, 24, 72, 168];
+const hoursChoices = (list) => list.map((h) => [String(h), h === 168 ? "7 days (most)" : h > 24 && h % 24 === 0 ? `${h / 24} days` : hoursLabel(h)]);
+// Fill a <select> from [value, label] pairs and choose `value`.
+function fillSelect(select, choices, value) {
+  select.replaceChildren(...choices.map(([v, t]) => el("option", { value: v, textContent: t })));
+  select.value = value;
+}
+
 function leaseTag(s) {
   const all = leasesOf(s);
   if (!all.length) return null;
@@ -809,7 +839,7 @@ function yoloAccessRow(y) {
   const end = el("button", { type: "button", class: "btn sm danger-ghost", textContent: "End", "aria-label": `End YOLO for ${who} to ${y.path}/`, onclick: () => endYolo(y.path, end, y.to) });
   return el("div", { class: "lrow" }, el("span", { class: "t2" },
     el("span", {}, el("span", { class: "tag yolo", textContent: "YOLO" }), " ", el("span", { class: "mono", textContent: `${y.path}/ · ${who}` })),
-    el("small", { textContent: `No prompt · ${endsAt(y.expires)}` })), end);
+    el("small", { textContent: leaseText([y], { yolo: true }) })), end);
 }
 function yoloAccessRows(s) {
   return yoloError && !s.public ? [el("p", { class: "form-error", role: "alert", textContent: yoloError })] : yolosFor(s).map(yoloAccessRow);
@@ -854,9 +884,8 @@ function openYolo(path, items) {
   $("yolo-path").textContent = `${path}/`;
   $("yolo-sub").textContent = `Folder · ${plural(items.length, "item")} · ${live.length} ${live.length === 1 ? "is" : "are"} covered${items.length > live.length ? ` (${items.length - live.length} public stays as it is)` : ""}`;
   $("yolo-warn-text").replaceChildren("Agents can use every key in ", el("b", { textContent: `${path}/` }), " without Touch ID", ...(only.length ? [", including ", el("b", { textContent: plural(only.length, "Only me key") })] : []), " until this ends. Keys you add here while it is on are covered too. The keys keep their level at rest.");
-  $("yolo-to").replaceChildren(el("option", { value: "any", textContent: "Any agent" }), ...["claude", "pi", "codex", "kiro", "cursor"].map((k) => el("option", { value: k, textContent: `Any ${k} agent` })));
-  $("yolo-to").value = "claude";
-  $("yolo-hours").value = "6";
+  fillSelect($("yolo-to"), agentChoices(), "claude");
+  fillSelect($("yolo-hours"), hoursChoices(YOLO_HOURS), "6");
   $("yolo-table").tBodies[0].replaceChildren(...items.map((s) => {
     const id = accessOf(s);
     const [text, cls] = s.public ? ["unchanged", "dim"] : id === "agents" ? ["already no prompt", "dim"] : id === "agents-touch" ? ["no prompt", ""] : ["no prompt (normally refused)", "warn-cell"];
@@ -941,7 +970,7 @@ function folderRow(path, items, matches) {
       el("div", { class: "menu-heading" }, el("b", { textContent: path + "/" }), el("button", { type: "button", class: "ibtn", "aria-label": "Close folder menu", onclick: () => { menu.open = false; menu.querySelector("summary").focus(); } }, icon(ICON_CLOSE))),
       el("button", { class: "btn", textContent: "Open", onclick: () => navigateFolder(path) }),
       el("button", { class: "btn", textContent: "New secret here", onclick: () => openAdd(path) }),
-      el("button", { class: "btn", textContent: "Temporary access for folder", onclick: () => openFolderDetail(path) }),
+      ...(path === "aws" ? [] : [el("button", { class: "btn", textContent: "Temporary access for folder", onclick: () => openGrantSet("folder", path) })]),
       ...(path === "aws" || path.startsWith("aws/") || path === "sources" || path.startsWith("sources/") ? [] : [folderYolos(path).length
         ? el("button", { class: "btn danger-text", textContent: "End YOLO", "aria-label": `End YOLO for ${folderYolos(path).map((y) => granteeName(y.to)).join(" and ")} to ${path}/`, onclick: () => endYolo(path) })
         : el("button", { class: "btn danger-text", textContent: "YOLO for agents", onclick: () => openYolo(path, items) })]),
@@ -1347,47 +1376,64 @@ function eventSummary(ev) {
   return "";
 }
 
+// Folders of a scope. The daemon sends `cwds` (several) or `cwd` (one); always read them through this.
+const scopeFolders = (sc) => (Array.isArray(sc?.cwds) ? sc.cwds : sc?.cwd ? [sc.cwd] : []);
+
 function scopeLabel(sc) {
   if (!sc) return "";
-  const v = [];
-  if (sc.cwd) v.push(`only in ${sc.cwd.replace(/^\/Users\/[^/]+/, "~")}`);
-  if (sc.cmds && sc.cmds.length) v.push(`only ${sc.cmds.map(c => typeof c === "string" ? c : c.path).join("/")}`);
+  const v = [], dirs = scopeFolders(sc);
+  if (dirs.length) v.push(`only in ${dirs.map(tildePath).join(", ")}`);
+  if (sc.cmds && sc.cmds.length) v.push(`only ${sc.cmds.map(c => typeof c === "string" ? c : c.path).join(", ")}`);
   if (sc.max_uses) v.push(`${sc.max_uses} uses max`);
   return v.join(", ");
 }
 
-// Details dialog target: one secret, or a whole folder (prefix, no trailing slash).
-let detail = null; // { kind: "secret" | "folder", name }
+// Details dialog target: one secret, or a set picked from one AWS portal or one folder.
+let detail = null; // { kind: "secret", name } | { kind: "set", scope: "portal" | "folder", name, picked: Set, all }
 
 function focusAccess(name) {
   if (selectedSecret !== name) { selectedSecret = name; renderLists(); renderInspector(); }
   $("inspector").querySelector(".compact-access input:checked, .compact-access input")?.focus();
 }
 async function openDetail(name) { selectedSecret = name; renderLists(); renderInspector(); $("inspector").querySelector("button")?.focus(); }
-async function openFolderDetail(path) { detail = { kind: "folder", name: path }; await showDetail(); }
+// `name` is the portal name or the folder path; `all` picks every selectable row at the first draw.
+async function openGrantSet(scope, name) { detail = { kind: "set", scope, name, picked: new Set(), all: true }; await showDetail(); }
 
 async function showDetail() {
   const dlg = $("detail-dialog");
   seenLeases = { scope: "", keys: new Set() };
-  $("lease-cwd").value = "";
+  resetLeaseFolders();
+  setLeaseError("");
+  resetGrantFlow();
+  grantRowsKey = ""; grantGone = []; grantNoteKey = "";
+  $("grant-filter").value = "";
+  showGrantStep();
+  $("lease-active").open = detail.kind === "secret"; // holders: open for one secret, collapsed for a set
   $("lease-cmds").value = "";
   $("lease-uses").value = "";
-  $("lease-hours").value = "2";
+  fillSelect($("lease-hours"), hoursChoices(LEASE_HOURS), "2");
   $("lease-to").replaceChildren(el("option", { value: "claude", textContent: "claude · any session" }));
   if (!dlg.open) openDialog(dlg);
   await renderDetail({ initializeGrantees: true });
+  if (detail?.kind === "set" && dlg.open) $("grant-filter").focus();
 }
 
+// The secrets that Give access sends: the one secret, or the picked rows of a set.
 function detailTargets() {
   if (!detail) return [];
-  return detail.kind === "secret"
-    ? secrets.filter((s) => s.name === detail.name)
+  if (detail.kind === "secret") return secrets.filter((s) => s.name === detail.name);
+  return detailScopeItems().filter((s) => detail.picked.has(s.name));
+}
+// Every secret the open dialog can give access to: the one secret, or all of the set's portal or folder.
+function detailScopeItems() {
+  if (!detail) return [];
+  if (detail.kind === "secret") return detailTargets();
+  return detail.scope === "portal" ? secrets.filter((s) => grantPortalOf(s) === detail.name)
     : secrets.filter((s) => s.name.startsWith(detail.name + "/"));
 }
-
 function detailEndPatterns() {
-  const names = detailTargets().filter((s) => !s.public).map((s) => s.name);
-  if (detail?.kind === "folder") names.push(detail.name + "/");
+  const names = detailScopeItems().filter((s) => !s.public).map((s) => s.name);
+  if (detail?.kind === "set" && detail.scope === "folder") names.push(detail.name + "/");
   return names;
 }
 
@@ -1406,10 +1452,20 @@ const joinNames = (names) => (names.length < 2 ? names.join("") : `${names.slice
 
 // "Any folder" or "Only in ~/code/app", then program and use limits.
 function leaseScopeLine(sc = {}) {
-  const v = [sc.cwd ? `Only in ${sc.cwd.replace(/^\/Users\/[^/]+/, "~")}` : "Any folder"];
+  const dirs = scopeFolders(sc), v = [dirs.length ? `Only in ${dirs.map(tildePath).join(", ")}` : "Any folder"];
   if (sc.cmds?.length) v.push(`only ${sc.cmds.map((c) => (c.path || c).split("/").pop()).join(", ")}`);
   if (sc.max_uses) v.push(`${sc.max_uses} uses max`);
   return v.join(" · ");
+}
+
+// The one text of a temporary access row. The dialog, the side panel, the Status page and YOLO rows use it.
+// items: one agent's access on one or more secrets, or one YOLO record. Order: who, count, limits, uses, end.
+function leaseText(items, { who = "", yolo = false, count = true } = {}) {
+  const soonest = items.reduce((a, b) => (a.expires < b.expires ? a : b));
+  const limits = [...new Set(items.map((l) => leaseScopeLine(l.scope || {})))];
+  const uses = items.reduce((n, l) => n + (l.uses || 0), 0);
+  return [who, count && items.length > 1 ? `${items.length} items` : "", yolo ? "No prompt" : limits.length > 1 ? "Limits differ" : limits[0],
+    yolo ? "" : `used ${uses}\u00d7`, endsAt(soonest.expires)].filter(Boolean).join(" · ");
 }
 
 // "ends 01:26", with the day when it is not today.
@@ -1424,16 +1480,15 @@ function clockGlyph() {
   return g;
 }
 
-// One row per agent. For a folder, an agent's row covers every item it has access to.
+// One row per agent. For a set, an agent's row covers every item it has access to.
 function leaseRow(who, items, onEnd) {
-  const uses = items.reduce((n, l) => n + (l.uses || 0), 0);
   const soonest = items.reduce((a, b) => (a.expires < b.expires ? a : b));
   const end = el("button", { type: "button", class: "btn sm danger-ghost", textContent: "End", "aria-label": `End temporary access for ${who}` });
   end.addEventListener("click", () => onEnd(end));
   return el("div", { class: "lrow" },
     el("span", { class: "gly", "aria-hidden": "true" }, clockGlyph()),
     el("span", { class: "t2" }, el("span", { class: "mono", textContent: who }),
-      el("small", { textContent: [items.length > 1 ? `${items.length} items` : "", leaseScopeLine(items[0].scope), `used ${uses}\u00d7`, endsAt(soonest.expires)].filter(Boolean).join(" · ") })),
+      el("small", { textContent: leaseText(items) })),
     el("span", { class: "hint", textContent: `${durShort(soonest.remaining)} left` }), end);
 }
 
@@ -1455,7 +1510,7 @@ function renderLeaseRows(leasable, isFolder) {
   $("lease-end-all-note").textContent = endAllNote;
   $("lease-end-all-note").hidden = !endAllNote;
   $("lease-end-all").setAttribute("aria-label", endAllNote ? `End all. ${endAllNote}` : "End all");
-  $("lease-count").textContent = isFolder ? plural(byAgent.size, "agent") : `${byAgent.size} of ${MAX_LEASES_PER_SECRET}${covered.length ? ` · ${covered.length} YOLO` : ""}`;
+  $("lease-count").textContent = `${isFolder ? plural(byAgent.size, "agent") : `${byAgent.size} of ${MAX_LEASES_PER_SECRET} agents`}${covered.length ? ` · ${covered.length} YOLO` : ""}`;
   const rows = [...byAgent.values()].sort((a, b) => Math.min(...a.leases.map((l) => l.expires)) - Math.min(...b.leases.map((l) => l.expires)));
   const nodes = [...rows.map((r) => leaseRow(granteeName(r.to), r.leases, (btn) => endLeases(r.names, r.to, btn))), ...covered.map(yoloAccessRow)];
   const scope = `${detail.kind}:${detail.name}`;
@@ -1471,9 +1526,9 @@ let seenLeases = { scope: "", keys: new Set() };
 // or stop when the secret already has the most. Other agents' access is never touched.
 function syncLeaseControls() {
   if (!detail) return;
+  if (detail.kind === "set") { if (renderGrantPicker() && grantStep === "review" && !grantBusy) reviewGrant({ hold: true }); syncGrantSet(); return; }
   const items = detailTargets();
   if (!items.length) return;
-  const isFolder = detail.kind === "folder";
   const leasable = items.filter((s) => !s.public);
   const chosen = chosenGrantee();
   const key = granteeValue(chosen), name = granteeName(chosen);
@@ -1483,17 +1538,14 @@ function syncLeaseControls() {
   const others = [...new Set(leasable.flatMap((s) => leasesOf(s)).filter((l) => granteeValue(l.to) !== key).map((l) => granteeName(l.to)))];
   const keep = others.length ? ` ${joinNames(others)} ${others.length > 1 ? "keep" : "keeps"} theirs.` : "";
   const grant = $("lease-grant");
-  grant.disabled = full || !$("lease-to").value;
-  grant.textContent = haveIt.length ? (isFolder ? `Replace ${name}'s access on all ${leasable.length}` : `Replace ${name}'s access`)
-    : isFolder ? `Give access to all ${leasable.length}` : "Give access";
+  grant.disabled = grantBusy || full || !$("lease-to").value;
+  grant.textContent = grantBusy ? "Waiting for Touch ID…" : haveIt.length ? `Replace ${name}'s access` : "Give access";
+  $("detail-title").textContent = `${haveIt.length ? "Change" : "Give"} temporary access · ${detail.name}`;
   let help;
   if (leasable.length === 0) {
     help = "Public entries are always available to agents; there's nothing to give.";
   } else if (full) {
-    help = isFolder ? `Some items here already have ${MAX_LEASES_PER_SECRET} temporary accesses. End one first.` : `This secret already has ${MAX_LEASES_PER_SECRET} temporary accesses. End one first.`;
-  } else if (isFolder) {
-    const replaces = haveIt.length ? ` Replaces ${name}'s existing access on ${plural(haveIt.length, "item")} and resets its use count; other agents keep theirs.` : others.length ? " Other agents keep their temporary access." : "";
-    help = `Lets the chosen agent use all ${leasable.length} non-public items in ${detail.name}/ without Touch ID until it ends, including ones that normally refuse agents. Covers what's in the folder now, not items added later. One Touch ID approves it.${replaces}`;
+    help = `This secret already has ${MAX_LEASES_PER_SECRET} temporary accesses. End one first.`;
   } else {
     const s = items[0];
     const relation = haveIt.length ? `Replaces ${name}'s temporary access and resets its use count.${keep}` : others.length ? `Adds a separate temporary access for ${name}.${keep}` : "";
@@ -1514,30 +1566,23 @@ function syncLeaseControls() {
 async function renderDetail({ initializeGrantees = false, metadataOnly = false } = {}) {
   const d = detail;
   if (!d) return;
+  if (d.kind === "set") { renderGrantSet({ initializeGrantees }); return; }
   const items = detailTargets();
   if (!items.length) { $("detail-dialog").close(); return; }
-  const isFolder = d.kind === "folder";
-  $("lease-target-name").textContent = isFolder ? `everything in ${d.name}/` : d.name;
-  $("detail-title").textContent = isFolder ? `Give temporary access · ${d.name}/` : `Change temporary access · ${d.name}`;
-  if (isFolder) {
-    const leasable = items.filter((s) => !s.public).length;
-    $("detail-sub").textContent = `Folder · ${items.length} ${items.length === 1 ? "item" : "items"} · ${leasable} can get temporary access (public ones don't need it)`;
-    $("detail-access").hidden = true;
-  } else {
-    const s = items[0];
-    const id = accessOf(s);
-    $("detail-sub").textContent = `${isAws(s.name) ? "AWS profile · " : ""}${accessLevel(id).label} · updated ${relTime(s.updated)}`;
-    $("detail-access").textContent = yoloOverride(s) || accessDetail(id);
-    $("detail-access").hidden = false;
-  }
+  $("lease-target-name").textContent = d.name;
+  $("grant-picker").hidden = true;
+  $("detail-activity").hidden = false;
+  const s = items[0], id = accessOf(s);
+  $("detail-sub").textContent = `${isAws(s.name) ? "AWS profile · " : ""}${accessLevel(id).label} · updated ${relTime(s.updated)}`;
+  $("detail-access").textContent = yoloOverride(s) || accessDetail(id);
+  $("detail-access").hidden = false;
 
-
-  // Temporary access. Any non-public secret can have it; for a folder it's every one inside.
+  // Temporary access. Any non-public secret can have it.
   const leasable = items.filter((s) => !s.public);
-  renderLeaseRows(leasable, isFolder);
+  renderLeaseRows(leasable, false);
   const controls = document.querySelector("#lease-form .lease-controls");
   // Agents · no prompt: a grant changes nothing, so offer the real fix instead.
-  const noPrompt = !isFolder && accessOf(items[0]) === "agents";
+  const noPrompt = accessOf(items[0]) === "agents";
   controls.hidden = leasable.length === 0 || noPrompt;
   $("lease-form-title").hidden = controls.hidden;
   $("lease-grant").hidden = controls.hidden;
@@ -1550,14 +1595,10 @@ async function renderDetail({ initializeGrantees = false, metadataOnly = false }
   // but never reads activity or rebuilds editable draft controls.
   if (metadataOnly) return;
 
-  // Activity: per secret, or merged across the folder.
-  const names = isFolder ? items.map((s) => s.name) : [d.name];
+  // Activity of the one secret.
   let events = [];
   try {
-    const all = await Promise.all(names.map((n) => call("activity", { name: n, limit: 40 })));
-    const seen = new Set();
-    events = all.flat().filter((e) => { const k = e.id || `${e.ts}/${e.action}/${(e.secrets || []).join()}`; if (seen.has(k)) return false; seen.add(k); return true; })
-      .sort((a, b) => b.ts - a.ts).slice(0, 60);
+    events = [...await call("activity", { name: d.name, limit: 40 })].sort((a, b) => b.ts - a.ts).slice(0, 60);
   } catch { /* toast shown */ }
   if (detail !== d) return;
 
@@ -1567,11 +1608,10 @@ async function renderDetail({ initializeGrantees = false, metadataOnly = false }
     const sessions = new Map();
     for (const ev of events) if (ev.session && ev.kind && !sessions.has(ev.session)) sessions.set(ev.session, ev);
     const to = $("lease-to");
-    const base = ["pi", "claude", "codex", "kiro", "cursor"];
     // Agents that already hold access are offered too, so their access can be replaced.
     const holders = items.flatMap((s) => leasesOf(s)).filter((l) => l.to.type === "kind").map((l) => l.to.value);
-    const kinds = [...new Set([...events.filter((e) => e.kind).map((e) => e.kind), ...holders])].filter((k) => !base.includes(k));
-    const typeOpts = [["any", "Any agent"], ...base.concat(kinds).map((k) => [k, `Any ${k} agent`])];
+    const kinds = [...new Set([...events.filter((e) => e.kind).map((e) => e.kind), ...holders])].filter((k) => !AGENT_KINDS.includes(k));
+    const typeOpts = agentChoices(kinds);
     const sessOpts = [...sessions.values()].slice(0, 6).map((e) => [`session:${e.session}`, `Only ${e.kind} ${whoLabel(e).sess} (${e.cwd ? e.cwd.split("/").slice(-1)[0] + ", " : ""}${relTime(e.ts)})`]);
     const opts = [...typeOpts, ...sessOpts];
     const prev = to.value;
@@ -1585,7 +1625,7 @@ async function renderDetail({ initializeGrantees = false, metadataOnly = false }
     syncLeaseControls();
   }
 
-  renderActivity(events, isFolder);
+  renderActivity(events, false);
 }
 
 function renderActivity(events, showSecret) {
@@ -1644,20 +1684,30 @@ function renderActivityInto(rows, events, showSecret, onSecret = null) {
 }
 
 async function grantLease() {
+  if (grantBusy) return;
+  if (detail?.kind === "set") return grantSetLease();
   if (!$("lease-uses").reportValidity()) return;
   const hours = Number($("lease-hours").value);
   const to = $("lease-to").value;
   if (!to) return;
+  const d = detail;
   const names = detailTargets().filter((s) => !s.public).map((s) => s.name);
-  const cwd = $("lease-cwd").value.trim() || null;
+  const folders = leaseFolders();
   const cmds = $("lease-cmds").value.split(",").map((x) => x.trim()).filter(Boolean);
   const maxUses = Number($("lease-uses").value) || null;
+  setLeaseError("");
+  setGrantBusy(true);
+  let r = null, failure = null;
   try {
-    const r = await call("lease_grant", { names, to, hours, cwd, cmds, maxUses }, $("lease-grant"));
-    toast(r.length ? `Temporary access to ${plural(r.length, "item")} for ${r[0].to_label}: ${durShort(r[0].remaining)}` : "No eligible secrets");
-  } catch { return; }
+    r = await call("lease_grant", { names, to, hours, ...folderArgs(folders), cmds, maxUses }, null, { quiet: true });
+    // Folder-limit safety check (see folderLimitProblem).
+    const problem = folderLimitProblem(folders, r); if (problem) { await endMismatchedAccess(r, problem, d); return; }
+  } catch (err) { failure = friendlyError(err); } finally { setGrantBusy(false); }
+  if (failure !== null) { showGrantError(failure, d); return; }
+  toast(r.length ? `Temporary access to ${plural(r.length, "item")} for ${r[0].to_label}: ${durShort(r[0].remaining)}` : "No eligible secrets");
   await loadSecrets();
   renderDetail();
+  $("detail-close").focus(); // the inert form dropped the focus
 }
 
 // "Agents · no prompt" → "Agents · Touch ID" for the open secret (same set_policy call as the row select).
@@ -1683,6 +1733,571 @@ async function endLeases(names, to, button) {
   } catch { return; }
   await loadSecrets();
   renderDetail();
+}
+
+// ---------- grant sets: rules (pure; tested in tests/grant-set.test.js) ----------
+// A row is { name, group, state }: group = account id ("?" when unknown) or parent folder; state = "new" | "replace" | "full" | "public".
+// The Touch ID sheet shows at most this many characters of a field (helper `prompt_param`); longer text is refused.
+const PROMPT_FIELD_MAX = 120;
+// True when the daemon shows `text` unchanged: no control or invisible direction characters, at most 120 characters.
+const promptFieldFits = (text) => [...text].length <= PROMPT_FIELD_MAX && !/[\p{Cc}\u200B-\u200F\u2028-\u202E\u2060-\u206F\uFEFF\u061C]/u.test(text);
+// The names text of a grant by names, as the daemon builds it (`approval_names`).
+const approvalNamesText = (names) => `${names.length} secret${names.length === 1 ? "" : "s"}: ${names.join(", ")}`;
+const sameNames = (a, b) => a.length === b.length && [...a].sort().join("\n") === [...b].sort().join("\n");
+
+// State of one secret for the chosen agent (`key` is granteeValue): "public" needs no grant, "replace" already
+// has this agent's access, "full" has 8 other agents, "new" can get one.
+function grantRowState(s, key) {
+  if (s.public) return "public";
+  const held = leasesOf(s);
+  if (held.some((l) => granteeValue(l.to) === key)) return "replace";
+  return held.length >= MAX_LEASES_PER_SECRET ? "full" : "new";
+}
+const grantSelectable = (row) => row.state === "new" || row.state === "replace";
+// Add (`on` true) or remove (`on` false) the names of the selectable rows; a row that is not selectable is never added.
+function grantPick(picked, rows, on) {
+  for (const row of rows) if (grantSelectable(row)) { if (on) picked.add(row.name); else picked.delete(row.name); }
+  return picked;
+}
+// State of the check box of one group (or of the whole list).
+function grantGroupState(rows, picked) {
+  const open = rows.filter(grantSelectable), on = open.filter((row) => picked.has(row.name)).length;
+  return { total: open.length, on, checked: open.length > 0 && on === open.length, indeterminate: on > 0 && on < open.length, disabled: open.length === 0 };
+}
+// Forget picked names that have no selectable row now (gone, Public or full); returns the removed names, sorted.
+function grantPrune(picked, rows) {
+  const open = new Set(rows.filter(grantSelectable).map((row) => row.name));
+  const gone = [...picked].filter((name) => !open.has(name)).sort();
+  for (const name of gone) picked.delete(name);
+  return gone;
+}
+// "12 of 45 selected", and " · 3 replace claude's access" when picked rows already have this agent's access.
+function grantCountText(rows, picked, who) {
+  const open = rows.filter(grantSelectable), on = open.filter((row) => picked.has(row.name));
+  const replace = on.filter((row) => row.state === "replace").length;
+  return `${on.length} of ${open.length} selected` + (replace ? ` · ${replace} ${replace === 1 ? "replaces" : "replace"} ${who}'s access` : "");
+}
+// Which call gives the access. This function is the one place that chooses the call. `folderCall`: the whole-folder
+// call can be used for this folder (not aws or sources; the app and the daemon have it).
+function chooseGrantCall({ scope, portalCall, folderCall = false, rows, picked }) {
+  const portal = scope === "portal", names = [...new Set(rows.filter((row) => grantSelectable(row) && picked.has(row.name)).map((row) => row.name))].sort();
+  if (!names.length) return { blocked: portal ? "Select at least one profile." : "Select at least one secret." };
+  if (portal && portalCall) {
+    const solid = (list) => list.every((row) => grantSelectable(row) && picked.has(row.name));
+    const real = rows.filter((row) => row.state !== "public");
+    if (solid(real)) return { call: "portal_grant", accounts: null, names };
+    const groups = [...new Set(real.filter((row) => grantSelectable(row) && picked.has(row.name)).map((row) => row.group))];
+    if (groups.every((id) => /^\d{12}$/.test(id) && solid(real.filter((row) => row.group === id)))) return { call: "portal_grant", accounts: groups.sort(), names };
+  }
+  // A whole folder: every non-public row is selectable and picked. A subset goes by names.
+  if (scope === "folder" && folderCall && rows.filter((row) => row.state !== "public").every((row) => grantSelectable(row) && picked.has(row.name))) return { call: "folder_grant", names };
+  const prompt = approvalNamesText(names);
+  if (promptFieldFits(prompt)) return { call: "lease_grant", names, prompt };
+  const tail = portal ? (portalCall ? "Select whole accounts, or fewer profiles." : "Select fewer profiles.") : folderCall ? "Select the whole folder, or fewer secrets." : "Select fewer secrets.";
+  return { blocked: `The names do not fit in one Touch ID prompt. ${tail}` };
+}
+// Check a `portal_grant_preview` (kind "portal") or `folder_grant_preview` (kind "folder") answer before the Review step: "shape", "folders", "names" or null.
+function previewProblem(v, names, askedFolders, kind = "portal") {
+  const text = (x) => typeof x === "string", obj = (x) => x && typeof x === "object", folder = kind === "folder";
+  const listed = !obj(v) ? null : folder ? v.secrets : v.profiles; // the secrets the daemon would give
+  if (!obj(v) || !Array.isArray(listed) || !listed.length || !listed.every((p) => obj(p) && text(p.name) && (folder || (text(p.account) && text(p.role))))
+    || !text(v.digest) || !v.digest || !text(folder ? v.prefix : v.portal) || !text(v.prompt) || !text(v.grantee_label) || !text(v.scope_label) || typeof v.names_in_prompt !== "boolean"
+    || !Number.isFinite(Number(v.hours)) || !Number.isFinite(Number(v.expires)) || !Array.isArray(v.skipped_public) || !v.skipped_public.every(text)) return "shape";
+  // The preview did not keep the folder limits (an older app binary or daemon). Block before Review.
+  // A daemon that removed a duplicate or nested folder keeps fewer than asked: that is not wider, so it is not a fault.
+  const kept = scopeFolders(v.scope).length;
+  if ((kept === 0 && askedFolders.length > 0) || kept > askedFolders.length) return "folders";
+  // The portal call would give access to a different list than the one the user picked; the caller must not use it.
+  if (!sameNames(listed.map((p) => p.name), names)) return "names";
+  return null;
+}
+// One folder goes as `cwd`, several as `cwds` (contract with the Rust batch).
+const folderArgs = (folders) => (folders.length > 1 ? { cwds: folders } : { cwd: folders[0] || null });
+// Trim each folder, drop empty ones and exact duplicates, keep the order.
+const cleanFolders = (values) => [...new Set(values.map((v) => v.trim()).filter(Boolean))];
+// Folder-limit safety check. An older app binary or daemon can ignore the `cwds` field and give an access with
+// no folder limit. So after every grant the returned folders are checked; a wider access is ended at once
+// (endMismatchedAccess). The daemon puts folders in its own form (`~`, symbolic links, no duplicate or nested
+// folder), so the typed text cannot be compared: without a preview only the count is checked, and fewer
+// folders than asked is not a fault. With a preview, the returned set must be the preview's set.
+function folderLimitProblem(asked, views, expected = null) {
+  if (!Array.isArray(views)) return null;
+  for (const view of views) {
+    const got = scopeFolders(view?.scope);
+    if (asked.length > 0 && got.length === 0) return "none";
+    if (expected && !sameNames(got, expected)) return "different";
+    if (got.length > asked.length) return "more";
+  }
+  return null;
+}
+// ---------- end of grant set rules ----------
+
+// ---------- grant dialog: busy state, inline errors, folders ----------
+// A Touch ID prompt for a grant is pending. Kept here, not on a node, so a redraw cannot make a control active again.
+let grantBusy = false;
+function setGrantBusy(on) {
+  grantBusy = on;
+  const dlg = $("detail-dialog");
+  dlg.querySelector("form").inert = on; // every control in the dialog, also the ones a redraw builds later
+  dlg.classList.toggle("busy", on);
+  dlg.setAttribute("aria-busy", String(on));
+  const x = dlg.querySelector(":scope > .dialog-close");
+  if (x) x.disabled = on;
+  syncLeaseControls();
+}
+// While a Touch ID prompt is pending the dialog stays open: its result must be shown.
+// Esc in Review goes back to Choose; the close button sends an untrusted `cancel` and still closes.
+function onDetailCancel(e) {
+  if (grantBusy) e.preventDefault();
+  else if (grantStep === "review" && e.isTrusted) { e.preventDefault(); grantBack(); }
+}
+
+// Inline error of the temporary access form (role="alert"). `field` marks the control that the error is about.
+// In the Review step the error shows under the Review list instead.
+// An error about a folder input shows next to the folder inputs (#lease-cwd-error) in the Choose step.
+function setLeaseError(text, field = null) {
+  const review = grantStep === "review", folder = !review && !!field && leaseFolderInputs().includes(field);
+  const sink = review ? "grant-review-error" : folder ? "lease-cwd-error" : "lease-error";
+  for (const id of ["lease-error", "lease-cwd-error", "grant-review-error"]) $(id).textContent = id === sink ? text : "";
+  for (const n of $("lease-form").querySelectorAll("[aria-invalid]")) { n.removeAttribute("aria-invalid"); n.removeAttribute("aria-describedby"); }
+  if (text && field) { field.setAttribute("aria-invalid", "true"); field.setAttribute("aria-describedby", sink); }
+}
+// The control that a known error text is about, else null.
+function leaseErrorField(text) {
+  const missing = "This folder does not exist: ";
+  if (text.startsWith(missing)) return leaseFolderInputs().find((n) => n.value.trim() === text.slice(missing.length)) || $("lease-cwd");
+  if (text === "One of the folders does not exist.") return $("lease-cwd");
+  if (text.startsWith("the running karambit daemon did not keep the folder limit")) return $("lease-cwd");
+  if (text.startsWith("Choose a duration")) return $("lease-hours");
+  if (text.startsWith("The limits are not valid")) return $("lease-uses");
+  if (text.startsWith("The limits do not fit in one Touch ID prompt") && leaseFolders().length > 1) return $("lease-cwd");
+  return null;
+}
+// Show a grant error in the dialog that asked for it. When that dialog is closed or shows another target, use a toast.
+function showGrantError(text, d) {
+  if ($("detail-dialog").open && detail === d) {
+    const review = grantStep === "review", field = review ? null : leaseErrorField(text);
+    setLeaseError(text, field);
+    (review ? $("grant-confirm") : field || $("lease-grant")).focus();
+  } else toast(text, true, "Couldn't give temporary access");
+}
+
+const MAX_GRANT_FOLDERS = 8;
+let leaseFolderSeq = 0;
+const leaseFolderInputs = () => [$("lease-cwd"), ...$("lease-cwd-more").querySelectorAll("input")];
+const leaseFolders = () => cleanFolders(leaseFolderInputs().map((n) => n.value));
+function syncLeaseFolders() {
+  $("lease-cwd-add").disabled = leaseFolderInputs().length >= MAX_GRANT_FOLDERS;
+  $("lease-cwd-hint").hidden = leaseFolderInputs().length < 2; // the daemon decides what fits; the hint only warns
+}
+function resetLeaseFolders() {
+  $("lease-cwd").value = "";
+  $("lease-cwd-more").replaceChildren();
+  syncLeaseFolders();
+}
+function addLeaseFolder() {
+  if (leaseFolderInputs().length >= MAX_GRANT_FOLDERS) return;
+  const id = `lease-cwd-${++leaseFolderSeq}`;
+  const input = el("input", { id, autocomplete: "off", spellcheck: false, placeholder: "Absolute path" });
+  const remove = el("button", { type: "button", class: "ibtn", "aria-label": "Remove this folder", title: "Remove this folder" }, icon(ICON_CLOSE));
+  const pair = el("span", { class: "lease-pair lease-pair-fill" }, el("label", { htmlFor: id, textContent: "or in" }), input, remove);
+  remove.addEventListener("click", () => { pair.remove(); syncLeaseFolders(); $("lease-cwd-add").focus(); });
+  $("lease-cwd-more").append(pair);
+  syncLeaseFolders();
+  input.focus();
+}
+
+// The grant came back with other folder limits than the user asked for (see folderLimitProblem). End that access at once
+// through the normal end call, and say what happened. `views` are the lease views of the grant.
+async function endMismatchedAccess(views, problem, d) {
+  const names = views.map((v) => v.name), to = views[0].to;
+  let text = problem === "none" ? "This access had no folder limit: that is wider than you asked."
+    : problem === "more" ? "This access had more folders than you asked: that is wider than you asked."
+      : "This access did not have the folder limits that you asked for.";
+  try {
+    await call("lease_revoke", { names, to }, null, { quiet: true });
+    text += " Karambit ended it at once. Give one folder, or update Karambit, then try again.";
+  } catch (err) { text += ` Karambit could not end it: ${friendlyError(err)} End it now on the Status page.`; }
+  try { await loadSecrets(); } catch { /* the next refresh shows the state */ }
+  setGrantBusy(false); // the error moves focus, so the dialog must be active first
+  showGrantError(text, d);
+  if ($("detail-dialog").open && detail === d) renderDetail();
+}
+
+// End all in the dialog: say what ends, also folder YOLO, and ask first.
+async function endAllInDialog() {
+  const d = detail;
+  if (!d || grantBusy) return;
+  const patterns = detailEndPatterns(), note = endAllYoloNote(endAllYolosFor(patterns));
+  const where = d.kind === "secret" ? d.name : d.scope === "portal" ? `the profiles of ${d.name}` : `${d.name}/`;
+  if (!(await confirmDialog("End all temporary access here?", [`Every agent loses its temporary access to ${where} now.`, note.replace("End all also ends", "This also ends")].filter(Boolean), "End all"))) return;
+  if (detail !== d) return;
+  endLeases(patterns, null, $("lease-end-all"));
+}
+
+// ---------- grant sets: picker and review ----------
+// Set when the running daemon answers a portal grant with "bad request": it is older than this app.
+let portalGrantUnsupported = false;
+// Set when the app or the running daemon does not have the folder grant commands (folder_grant_preview, folder_grant).
+let folderGrantUnsupported = false;
+let grantStep = "choose";   // "choose" | "review" (sets only)
+let grantPlan = null;        // the reviewed plan: exactly what "Give access · Touch ID" sends
+let grantReviewSeq = 0;      // a newer review, Back or an edit drops an older preview answer
+let grantReviewing = false;  // a preview read is running
+let grantRowsNow = [];       // rows of the last picker draw
+let grantRowsKey = "";       // signature of those rows: the list is rebuilt only when it changes
+let grantGone = [];          // names that left the selection in a redraw (shown in the note)
+let grantNoteKey = "";       // what #grant-note shows now: its children are rebuilt only when this changes
+let grantView = { rows: [], groups: [] }; // nodes of the last list draw
+// When the reviewed set changes under the user, the confirm button stays off for a short time.
+const GRANT_HOLD_MS = 1500;
+let grantHoldUntil = 0, grantHoldTimer = 0;
+
+// The AWS portal of a profile (registration or fetched details), else null.
+function grantPortalOf(s) {
+  if (!isAws(s.name)) return null;
+  const p = awsPlace(s);
+  return p.kind === "sso" ? p.portal : null;
+}
+// A folder set can always be given; a portal set only while that portal is signed in.
+function grantSignedIn() { return detail.scope !== "portal" || !!ssoPortals.find((p) => p.portal === detail.name)?.logged_in; }
+
+// One row per secret of the set, sorted by group, then role, then name.
+function grantSetRows() {
+  const portal = detail.scope === "portal", signedIn = grantSignedIn(), key = granteeValue(chosenGrantee());
+  return detailScopeItems().map((s) => {
+    const place = portal ? awsPlace(s) : null, [parent, last] = splitName(s.name), group = portal ? place.account || "?" : parent;
+    return { s, name: s.name, label: portal ? s.name.slice(4) : last, role: portal ? place.role || "" : "", group,
+      groupLabel: portal ? (group === "?" ? "Account after unlock" : awsAccountText(detail.name, group)) : `${group}/`,
+      state: portal && !signedIn && !s.public ? "out" : grantRowState(s, key),
+      lease: leasesOf(s).find((l) => granteeValue(l.to) === key) || null };
+  }).sort((a, b) => a.groupLabel.localeCompare(b.groupLabel) || (a.role || a.label).localeCompare(b.role || b.label) || a.label.localeCompare(b.label));
+}
+// `text` is the lower-case, trimmed filter.
+const grantRowMatches = (row, text) => !text || `${row.label} ${row.role} ${row.groupLabel} ${row.group}`.toLowerCase().includes(text);
+const grantFilterText = () => $("grant-filter").value.trim().toLowerCase();
+const grantVisibleRows = () => grantRowsNow.filter((row) => grantRowMatches(row, grantFilterText()));
+// Which daemon-resolved calls the open dialog may use; `daemon` false: none (the fallback by names).
+// The folder call is never used for `aws` and `sources`: the daemon refuses it there.
+const grantCalls = (daemon = true) => ({ portalCall: daemon && detail.scope === "portal" && grantSignedIn() && !portalGrantUnsupported,
+  folderCall: daemon && detail.scope === "folder" && !folderGrantUnsupported && !/^(aws|sources)(\/|$)/.test(detail.name) });
+// What the open dialog would call for the picked rows now.
+const grantChoice = () => chooseGrantCall({ scope: detail.scope, ...grantCalls(), rows: grantRowsNow, picked: detail.picked });
+
+function grantStateText(row, who) {
+  if (row.state === "public") return "Public · needs no grant";
+  if (row.state === "full") return `${MAX_LEASES_PER_SECRET} of ${MAX_LEASES_PER_SECRET} · end one first`;
+  if (row.state === "out") return "Signed out";
+  return row.state === "replace" && row.lease ? `Replaces ${who}'s access · ${endsAt(row.lease.expires)}` : "";
+}
+// The list: one fieldset per group, one check box per row. Returns the nodes and a map of them for later syncs.
+function grantListNodes(rows) {
+  const who = granteeName(chosenGrantee()), view = { rows: [], groups: [] }, byGroup = new Map();
+  for (const row of rows) byGroup.set(row.group, [...(byGroup.get(row.group) || []), row]);
+  const nodes = [...byGroup].map(([id, list]) => {
+    const box = el("input", { type: "checkbox" }), count = el("span", { class: "hint grant-group-count" });
+    box.dataset.group = id;
+    const entry = { id, box, count, rows: list.map((row) => {
+      const check = el("input", { type: "checkbox", disabled: !grantSelectable(row) });
+      check.dataset.secret = row.name;
+      const label = el("label", { class: `grant-row${grantSelectable(row) ? "" : " off"}` }, check,
+        row.role ? el("span", { class: "grant-role", textContent: row.role }) : null,
+        el("span", { class: "grant-name mono", textContent: row.label }), levelBadge(row.s),
+        el("span", { class: "grant-state", textContent: grantStateText(row, who) }));
+      return { row, check, label };
+    }) };
+    entry.set = el("fieldset", { class: "grant-group" }, el("legend", {}, el("label", {}, box, el("span", { class: "grant-group-name", textContent: list[0].groupLabel }), count)), ...entry.rows.map((r) => r.label));
+    view.groups.push(entry);
+    view.rows.push(...entry.rows);
+    return entry.set;
+  });
+  return { view, nodes };
+}
+
+// Draw the picker from the secrets now. Returns true when the set changed: rows rebuilt, or picked names removed.
+function renderGrantPicker() {
+  const rows = grantSetRows();
+  grantRowsNow = rows;
+  if (detail.all) { grantPick(detail.picked, rows, true); detail.all = false; }
+  const gone = grantPrune(detail.picked, rows);
+  if (gone.length) grantGone = gone;
+  const key = JSON.stringify([detail.scope, detail.name, grantSignedIn(), granteeName(chosenGrantee()),
+    rows.map((row) => [row.name, row.group, row.groupLabel, row.role, row.state, row.lease?.expires || 0, accessOf(row.s)])]);
+  const rebuild = key !== grantRowsKey;
+  if (rebuild) {
+    const list = $("grant-list"), inList = list.contains(document.activeElement), at = inList ? document.activeElement.dataset || {} : {};
+    const built = rows.length ? grantListNodes(rows) : null;
+    grantView = built ? built.view : { rows: [], groups: [] };
+    list.replaceChildren(...(built ? built.nodes : [el("p", { class: "grant-empty", textContent: detail.scope === "portal" ? "No AWS profiles yet." : "Nothing here can get temporary access." })]));
+    grantRowsKey = key;
+    applyGrantFilter();
+    syncGrantPicker();
+    if (inList) {
+      const back = grantView.rows.find((r) => r.row.name === at.secret && !r.check.disabled)?.check || grantView.groups.find((g) => g.id === at.group && !g.box.disabled)?.box;
+      (back || $("grant-filter")).focus();
+    }
+  } else { applyGrantFilter(); syncGrantPicker(); }
+  return rebuild || gone.length > 0;
+}
+// Hide the rows that the filter text does not match, and the groups that have no row left.
+function applyGrantFilter() {
+  const text = grantFilterText();
+  $("grant-filter").placeholder = detail.scope === "portal" ? "Filter by account, role or name" : "Filter by folder or name";
+  for (const r of grantView.rows) r.label.hidden = !grantRowMatches(r.row, text);
+  for (const g of grantView.groups) g.set.hidden = g.rows.every((r) => r.label.hidden);
+}
+// Check boxes, counts and the note from `detail.picked`. The list nodes are not rebuilt.
+function syncGrantPicker() {
+  const picked = detail.picked, who = granteeName(chosenGrantee()), visible = grantVisibleRows(), text = grantFilterText();
+  for (const r of grantView.rows) r.check.checked = picked.has(r.row.name);
+  for (const g of grantView.groups) {
+    const st = grantGroupState(visible.filter((row) => row.group === g.id), picked);
+    Object.assign(g.box, { checked: st.checked, indeterminate: st.indeterminate, disabled: st.disabled });
+    g.count.textContent = `${st.on} of ${st.total}`;
+  }
+  const all = grantGroupState(visible, picked);
+  Object.assign($("grant-all"), { checked: all.checked, indeterminate: all.indeterminate, disabled: all.disabled });
+  $("grant-all-text").textContent = `Select all${text ? " shown" : ""} (${all.total})`;
+  const choice = picked.size ? grantChoice() : null;
+  $("grant-count").textContent = grantCountText(grantRowsNow, picked, who) + (choice?.blocked ? ` · ${choice.blocked}` : "");
+  syncGrantNote();
+}
+// Signed-out portal, empty portal, and names that left the selection. Rebuilt only when its text changes, so a focused button stays.
+function syncGrantNote() {
+  const portal = detail.scope === "portal", kind = !portal ? "" : !grantSignedIn() ? "out" : grantRowsNow.length ? "" : "empty";
+  const gone = grantGone.length ? `No longer in the list: ${grantGone.slice(0, 5).join(", ")}${grantGone.length > 5 ? ` and ${grantGone.length - 5} more` : ""}.` : "";
+  const key = JSON.stringify([kind, detail.name, gone]), note = $("grant-note");
+  if (key !== grantNoteKey) {
+    grantNoteKey = key;
+    const children = [];
+    if (kind === "out") children.push(el("span", { textContent: `Portal ${detail.name} is signed out. Sign in, then select profiles.` }), signInButton(detail.name, `Sign in to AWS portal ${detail.name}`));
+    if (kind === "empty") {
+      const imp = el("button", { type: "button", class: "btn sm", textContent: "Import roles", "aria-label": `Import all roles from ${detail.name}` });
+      imp.addEventListener("click", () => openSsoImport(detail.name, imp));
+      children.push(imp);
+    }
+    if (gone) children.push(el("span", { textContent: gone }));
+    note.replaceChildren(...children);
+  }
+  note.hidden = !kind && !gone;
+}
+
+// A pick changed: the note about names that left is old now.
+function grantPicked() { grantGone = []; syncGrantPicker(); syncGrantSet(); }
+function onGrantListChange(e) {
+  if (detail?.kind !== "set") return;
+  const t = e.target;
+  if (t.dataset.secret) { if (t.checked) detail.picked.add(t.dataset.secret); else detail.picked.delete(t.dataset.secret); }
+  else if (t.dataset.group !== undefined) grantPick(detail.picked, grantVisibleRows().filter((row) => row.group === t.dataset.group), t.checked);
+  else return;
+  grantPicked();
+}
+function onGrantAll(e) { if (detail?.kind !== "set") return; grantPick(detail.picked, grantVisibleRows(), e.target.checked); grantPicked(); }
+function onGrantFilter() { if (detail?.kind !== "set") return; applyGrantFilter(); syncGrantPicker(); }
+// Cmd+A picks every visible row; in the filter field it keeps its text meaning.
+function onGrantKeydown(e) {
+  if (detail?.kind !== "set" || !(e.metaKey || e.ctrlKey) || e.key !== "a" || e.target === $("grant-filter")) return;
+  e.preventDefault();
+  grantPick(detail.picked, grantVisibleRows(), true);
+  grantPicked();
+}
+// Any edit in the form while a preview is running: its answer is for an older form.
+function onLeaseFormInput() {
+  setLeaseError("");
+  if (grantReviewing) { dropGrantReview(); if (detail?.kind === "set") syncGrantSet(); }
+}
+
+// ----- the set in the dialog: header, controls, Review -----
+function renderGrantSet({ initializeGrantees = false } = {}) {
+  const d = detail, items = detailScopeItems(), portal = d.scope === "portal";
+  if (!portal && !items.length) { $("detail-dialog").close(); return; }
+  const leasable = items.filter((s) => !s.public);
+  $("detail-sub").textContent = portal ? `AWS portal · ${plural(items.length, "profile")} · ${leasable.length} can get temporary access`
+    : `Folder · ${plural(items.length, "item")} · ${leasable.length} can get temporary access (Public ones do not need it)`;
+  $("detail-access").hidden = true;
+  $("lease-target-name").textContent = portal ? `the selected profiles of ${d.name}` : `the selected secrets in ${d.name}/`;
+  renderLeaseRows(leasable, true);
+  document.querySelector("#lease-form .lease-controls").hidden = false;
+  $("lease-form-title").hidden = false;
+  $("lease-grant").hidden = false;
+  document.querySelector("#lease-form .lease-limits").hidden = false;
+  $("lease-require-touch").hidden = true;
+  $("grant-picker").hidden = false;
+  $("detail-activity").hidden = true; // a set never reads activity
+  if (initializeGrantees) {
+    // Agents that already hold access are offered too, so their access can be replaced.
+    const kinds = [...new Set(items.flatMap((s) => leasesOf(s)).filter((l) => l.to.type === "kind").map((l) => l.to.value))].filter((k) => !AGENT_KINDS.includes(k));
+    const to = $("lease-to"), prev = to.value;
+    to.replaceChildren(el("optgroup", { label: "Agent type" }, ...agentChoices(kinds).map(([v, l]) => el("option", { value: v, textContent: l }))));
+    to.value = prev;
+  }
+  const changed = renderGrantPicker();
+  syncDetailPrimary();
+  syncGrantSet();
+  if (grantStep === "review" && changed && !grantBusy) reviewGrant({ hold: true });
+}
+// Title, Review button and help of the Choose step.
+function syncGrantSet() {
+  const d = detail, portal = d.scope === "portal", picked = grantRowsNow.filter((row) => d.picked.has(row.name));
+  $("detail-title").textContent = `${picked.some((row) => row.state === "replace") ? "Change" : "Give"} temporary access · ${portal ? d.name : `${d.name}/`}`;
+  const grant = $("lease-grant");
+  grant.disabled = grantBusy || grantReviewing || !picked.length || !$("lease-to").value;
+  grant.textContent = "Review";
+  $("lease-help").textContent = `The chosen agent can use the selected ${portal ? "profiles" : "secrets"} without Touch ID until the access ends, also the ones that normally refuse agents. One Touch ID approves the full selection. Other agents keep their temporary access.`;
+  $("lease-help").hidden = false;
+  $("lease-touch-note").hidden = true;
+  syncGrantReview();
+}
+
+// ----- Review -----
+function showGrantStep() {
+  const review = grantStep === "review";
+  $("grant-choose").hidden = review;
+  $("grant-review").hidden = !review;
+  $("detail-done-row").hidden = review;
+}
+// Drop a running or older preview answer.
+function dropGrantReview() { grantReviewSeq++; grantReviewing = false; }
+function clearGrantHold() { grantHoldUntil = 0; clearTimeout(grantHoldTimer); }
+// Back to Choose, and when the dialog opens or closes: no plan, no running preview, no hold.
+function resetGrantFlow() { grantStep = "choose"; grantPlan = null; dropGrantReview(); clearGrantHold(); }
+function grantBack() {
+  resetGrantFlow();
+  showGrantStep();
+  if (detail?.kind === "set") syncGrantSet();
+  $("lease-grant").focus();
+}
+function syncGrantReview() {
+  const confirm = $("grant-confirm");
+  confirm.disabled = grantBusy || grantReviewing || Date.now() < grantHoldUntil;
+  confirm.textContent = grantBusy ? "Waiting for Touch ID…" : "Give access · Touch ID";
+}
+// The reviewed set changed under the user: keep the confirm button off for a moment so a click on the old list cannot land on the new one.
+function holdGrantConfirm() {
+  clearTimeout(grantHoldTimer);
+  grantHoldUntil = Date.now() + GRANT_HOLD_MS;
+  grantHoldTimer = setTimeout(() => { grantHoldUntil = 0; syncGrantReview(); }, GRANT_HOLD_MS);
+}
+
+// Make the plan of the picked names and show it. For a portal or a whole folder, the daemon's preview is read first; the
+// daemon-resolved call is planned only when the daemon's list is exactly the picked list. Any other case gives by names.
+async function reviewGrant({ hold = false } = {}) {
+  const d = detail;
+  if (!d || d.kind !== "set" || grantBusy) return;
+  if (!$("lease-uses").reportValidity()) return;
+  const to = $("lease-to").value;
+  if (!to) return;
+  const hours = Number($("lease-hours").value), folders = leaseFolders();
+  const cmds = $("lease-cmds").value.split(",").map((x) => x.trim()).filter(Boolean), maxUses = Number($("lease-uses").value) || null;
+  const limits = { to, hours, ...folderArgs(folders), cmds, maxUses };
+  const seq = ++grantReviewSeq;
+  grantReviewing = false;
+  const fail = (text) => { if (grantStep === "review") grantBack(); const field = leaseErrorField(text); setLeaseError(text, field); (field || $("lease-grant")).focus(); };
+  if (!hold) setLeaseError(""); // a re-review keeps the error that is on screen
+  let choice = grantChoice(), plan = null, problem = null;
+  if (choice.call === "portal_grant" || choice.call === "folder_grant") {
+    const portal = choice.call === "portal_grant";
+    grantReviewing = true; syncGrantSet();
+    let view = null, error = null;
+    // The daemon accepts the folder with or without a trailing slash and answers with none.
+    const previewArgs = portal ? { portal: d.name, accounts: choice.accounts, ...limits } : { prefix: d.name, ...limits };
+    try { view = await invoke(`${choice.call}_preview`, previewArgs); } catch (err) { error = err; }
+    if (seq !== grantReviewSeq || detail !== d) return; // a newer review, Back, an edit or another target owns the dialog
+    grantReviewing = false;
+    syncGrantSet();
+    const errorText = error ? String(error instanceof Error ? error.message : error).replace(/^Error:\s*/, "") : "";
+    problem = error ? null : previewProblem(view, choice.names, folders, portal ? "portal" : "folder");
+    // "Not available": an older daemon answers "bad request" or says that it is older than the command; an older app has no such command.
+    // The other daemon text (older, and it cannot limit an access to several folders) is a real error and is shown.
+    if (error && (errorText.startsWith("bad request") || errorText.startsWith("the running karambit daemon is older than this command;") || /^command \S+ not found/i.test(errorText))) { if (portal) portalGrantUnsupported = true; else folderGrantUnsupported = true; }
+    else if (error) return fail(friendlyError(error));
+    else if (problem === "shape") return fail("The daemon sent an answer this app can't read. Restart Karambit, then try again.");
+    // The preview did not keep the folder limits (see previewProblem).
+    else if (problem === "folders") return fail(`Karambit did not keep the folder limits: you gave ${folders.length}, it kept ${scopeFolders(view.scope).length}. Give one folder, or update Karambit, then try again.`);
+    else if (!problem) plan = { call: choice.call, names: choice.names, folders, expectFolders: scopeFolders(view.scope), view,
+      args: portal ? { portal: d.name, accounts: choice.accounts, ...limits, digest: view.digest } : { prefix: d.name, ...limits, digest: view.digest } };
+    // "names" (the daemon's list is not the picked list) or not available: never use the daemon-resolved call; try by names.
+    if (!plan) choice = chooseGrantCall({ scope: d.scope, ...grantCalls(false), rows: grantRowsNow, picked: d.picked });
+  }
+  if (!plan && choice.blocked) {
+    return fail(problem === "names" ? `The ${d.scope === "portal" ? "profile" : "secret"} list in Karambit is different from this selection, and the names do not fit in one Touch ID prompt. Select fewer ${d.scope === "portal" ? "profiles" : "secrets"}.`
+      : portalGrantUnsupported && d.scope === "portal" ? `${choice.blocked} The running Karambit daemon is older than this app: restart Karambit to give access to a whole portal.` : choice.blocked);
+  }
+  if (!plan) plan = { call: "lease_grant", names: choice.names, folders, expectFolders: null, view: null, prompt: choice.prompt,
+    args: { names: choice.names, ...limits } };
+  grantPlan = plan; grantStep = "review";
+  drawGrantReview(plan);
+  showGrantStep();
+  if (hold) holdGrantConfirm(); else clearGrantHold();
+  syncGrantReview();
+  if (!hold) $("grant-review-title").focus();
+}
+
+// The Review text. A daemon-resolved call (portal or folder) shows only what the daemon's preview says; a call by names shows the picker rows.
+function drawGrantReview(plan) {
+  const portal = detail.scope === "portal", v = plan.view, viaDaemon = !!plan.view, args = plan.args;
+  $("grant-review-title").textContent = `Review · ${plural(plan.names.length, portal ? "profile" : "secret")}`;
+  const stateOf = (name) => grantRowsNow.find((row) => row.name === name)?.state;
+  const mark = (name) => (stateOf(name) === "replace" ? el("span", { class: "tag warn", textContent: "Replace" }) : stateOf(name) === "new" ? el("span", { class: "tag ok", textContent: "New" }) : null);
+  const asBadge = (p) => levelBadge({ name: p.name, tier: p.tier, agent_allowed: p.agent_allowed, public: false });
+  const entries = viaDaemon && plan.call === "folder_grant"
+    ? v.secrets.map((p) => { const group = splitName(p.name)[0]; return { name: p.name, group, groupLabel: `${group}/`, role: "", badge: asBadge(p) }; })
+    : viaDaemon
+      ? v.profiles.map((p) => ({ name: p.name, group: p.account, groupLabel: p.account && p.account !== "?" ? awsAccountText(v.portal, p.account) : "Account after unlock", role: p.role, badge: asBadge(p) }))
+      : grantRowsNow.filter((row) => plan.names.includes(row.name)).map((row) => ({ name: row.name, group: row.group, groupLabel: row.groupLabel, role: row.role, badge: levelBadge(row.s) }));
+  const groups = new Map();
+  for (const e of entries) groups.set(e.group, [...(groups.get(e.group) || []), e]);
+  const list = el("div", { class: "grant-review-list" }, ...[...groups.values()].sort((a, b) => a[0].groupLabel.localeCompare(b[0].groupLabel)).flatMap((items) => [
+    el("p", { class: "small muted", textContent: items[0].groupLabel }),
+    el("ul", { class: "request-secrets" }, ...items.sort((a, b) => (a.role || a.name).localeCompare(b.role || b.name) || a.name.localeCompare(b.name)).map((e) => el("li", { class: "request-secret" },
+      el("span", { class: "mono", textContent: e.name }), e.role ? el("span", { class: "small muted", textContent: e.role }) : null, e.badge, mark(e.name))))]));
+  const who = $("lease-to").selectedOptions[0]?.textContent || args.to;
+  $("grant-review-body").replaceChildren(
+    el("p", { class: "small", textContent: viaDaemon ? `For ${v.grantee_label} · ${hoursLabel(Number(v.hours))} · ${leaseScopeLine(v.scope)} · ${endsAt(Number(v.expires))}`
+      : `For ${who} · ${hoursLabel(args.hours)} · ${leaseScopeLine({ cwds: plan.folders, cmds: args.cmds, max_uses: args.maxUses })} · ${endsAt(Date.now() / 1000 + args.hours * 3600)}` }),
+    list,
+    viaDaemon && v.skipped_public.length ? el("p", { class: "small muted", textContent: `Not included (Public, no access is needed): ${v.skipped_public.join(", ")}` }) : null,
+    el("p", { class: "small muted", textContent: portal ? "Covers these profiles now, not ones imported later." : "Covers these secrets now, not ones added later." }),
+    viaDaemon && v.names_in_prompt === false ? el("p", { class: "small", textContent: "The Touch ID prompt does not list the names. Read this list before you approve." }) : null,
+    el("p", { class: "muted small", textContent: viaDaemon ? `Touch ID will show: “${v.prompt}” for “${v.grantee_label}”` : `Touch ID will show: “${plan.prompt}”` }));
+}
+
+// "Give access · Touch ID": sends the reviewed plan and nothing else.
+async function grantSetLease() {
+  const d = detail, plan = grantPlan;
+  if (grantBusy || !d || d.kind !== "set" || !plan || grantStep !== "review" || grantReviewing || Date.now() < grantHoldUntil) return;
+  // The plan is what Review showed. It is sent only while the selection is still the reviewed one.
+  const now = grantSetRows().filter((row) => grantSelectable(row) && d.picked.has(row.name)).map((row) => row.name);
+  if (!sameNames(now, plan.names)) { grantBack(); setLeaseError("The selection changed. Review it again."); return; }
+  setLeaseError("");
+  setGrantBusy(true);
+  let r = null, failure = null;
+  try {
+    if (plan.call !== "lease_grant") invalidateSecretMetadata(); // lease_grant does this inside call()
+    r = await call(plan.call, plan.args, null, { quiet: true });
+    // Folder-limit safety check (see folderLimitProblem).
+    const problem = folderLimitProblem(plan.folders, r, plan.expectFolders); if (problem) { await endMismatchedAccess(r, problem, d); return; }
+  } catch (err) { failure = friendlyError(err); } finally { setGrantBusy(false); }
+  if (failure !== null) {
+    // The list changed after the preview: read a new preview and show the new list, not only an error. grantBusy is false here.
+    if (plan.view && failure === GRANT_LIST_CHANGED && $("detail-dialog").open && detail === d && grantStep === "review") {
+      try { await loadSecrets(); } catch { /* the review below reads what is there */ }
+      // A redraw while the list loaded may have gone back to Choose: then the error shows there.
+      if (!($("detail-dialog").open && detail === d && grantStep === "review")) { showGrantError(failure, d); return; }
+      await reviewGrant({ hold: true });
+      if (detail !== d || grantStep !== "review") return; // the new review failed (back in Choose, with its own error) or the user left
+      if (grantPlan === plan) showGrantError(failure, d); // no new list was read: the old one is still shown
+      else { setLeaseError("The list changed after you reviewed it. Nothing was given. This is the new list: check it, then give access again."); $("grant-review-title").focus(); }
+      return;
+    }
+    showGrantError(failure, d);
+    return;
+  }
+  const first = Array.isArray(r) && r[0] && typeof r[0] === "object" ? r[0] : null;
+  toast(first ? `Temporary access to ${plural(r.length, d.scope === "portal" ? "profile" : "secret")} for ${first.to_label}: ${durShort(first.remaining)}` : "Temporary access given");
+  if ($("detail-dialog").open && detail === d) $("detail-dialog").close();
+  try { await loadSecrets(); } catch { /* call() already showed the error */ }
+  if (d.scope === "portal") loadSsoStatus();
 }
 
 // ---------- AWS profiles ----------
@@ -1984,6 +2599,7 @@ async function loadSsoStatus() {
   await refreshSso();
   renderSsoBanner();
   renderAwsPage();
+  if (detail?.kind === "set" && $("detail-dialog").open) renderDetail({ metadataOnly: true }); // a sign-in or sign-out changes the picker
 }
 
 // Sign-in limits, in minutes (null = as long as AWS allows). AWS's own session
@@ -2193,11 +2809,9 @@ function awsTree(profiles, shown, hits, signedOut) {
     const p = cur.p;
     head.append(el("span", { class: "aws-pane-state small muted", textContent: p.logged_in ? (p.renew_error ? "Can't renew · retrying" : portalUntil(p)) : "" }));
     if (p.logged_in) {
-      if (!portalGrantUnsupported) {
-        const tmp = el("button", { type: "button", class: "btn sm", textContent: "Temporary access", "aria-label": `Give temporary access to every profile of ${p.portal}` });
-        tmp.addEventListener("click", () => openPortalGrant(p.portal, tmp));
-        head.append(tmp);
-      }
+      const give = el("button", { type: "button", class: "btn sm", textContent: "Give access", "aria-label": `Give temporary access to profiles of ${p.portal}` });
+      give.addEventListener("click", () => openGrantSet("portal", p.portal));
+      head.append(give);
       const imp = el("button", { type: "button", class: "btn sm", textContent: "Import roles", "aria-label": `Import all roles from ${p.portal}` });
       imp.addEventListener("click", () => openSsoImport(p.portal, imp));
       const so = el("button", { type: "button", class: "btn sm", textContent: "Sign out", "aria-label": `Sign out of AWS portal ${p.portal}` });
@@ -2303,126 +2917,6 @@ async function openSsoImport(portal, trigger) {
   document.body.append(dlg); openDialog(dlg);
   dlg.querySelector(".dialog-back").hidden = false;
   filter.focus();
-}
-
-// Set when the running daemon answers a portal grant with "bad request": it is older than this app.
-let portalGrantUnsupported = false;
-
-// Temporary access to every non-public profile of one portal. Step 1 reads the limits, step 2 shows
-// the list the daemon resolved and asks to confirm; the daemon then asks for Touch ID.
-async function openPortalGrant(portal, trigger) {
-  const dlg = el("dialog", { class: "sso-import-dialog", "aria-labelledby": "portal-grant-title" });
-  const agent = el("select", { id: "portal-grant-to" }, el("option", { value: "any", textContent: "Any agent" }),
-    ...["pi", "claude", "codex", "kiro", "cursor"].map((k) => el("option", { value: k, textContent: `Any ${k} agent`, selected: k === "claude" })));
-  const hours = el("select", { id: "portal-grant-hours" }, ...[["1", "1 hour"], ["2", "2 hours"], ["3", "3 hours"], ["8", "8 hours"], ["24", "24 hours"], ["72", "3 days"]]
-    .map(([v, t]) => el("option", { value: v, textContent: t, selected: v === "2" })));
-  const folder = el("input", { id: "portal-grant-cwd", autocomplete: "off", spellcheck: false, placeholder: "Any folder (or absolute path)" });
-  const programs = el("input", { id: "portal-grant-cmds", autocomplete: "off", spellcheck: false, placeholder: "Absolute paths, comma-separated" });
-  const uses = el("input", { id: "portal-grant-uses", type: "number", min: "1", max: "10000", placeholder: "unlimited" });
-  const error1 = el("p", { class: "form-error", role: "alert" });
-  const error2 = el("p", { class: "form-error", role: "alert" });
-  const show = el("button", { type: "button", class: "btn primary", textContent: "Show profiles" });
-  const step1 = el("div", {},
-    el("label", { class: "lbl", htmlFor: "portal-grant-to", textContent: "Agent" }), agent,
-    el("label", { class: "lbl", htmlFor: "portal-grant-hours", textContent: "Duration" }), hours,
-    el("label", { class: "lbl", htmlFor: "portal-grant-cwd", textContent: "Only in folder" }), folder,
-    el("details", { class: "lease-limits" }, el("summary", { textContent: "More limits" }),
-      el("div", { class: "limit-grid" },
-        el("label", { htmlFor: "portal-grant-cmds", textContent: "Only for programs" }), programs,
-        el("label", { htmlFor: "portal-grant-uses", textContent: "Max uses per profile" }), uses)),
-    el("p", { class: "hint", textContent: "Gives the chosen agent temporary access to every profile of this portal except Public ones, including Only me profiles. It covers the profiles that are in the portal now. Profiles that you add or import later are not included." }),
-    error1, el("div", { class: "actions" }, show));
-  const step2 = el("div", { hidden: true });
-  const back = el("button", { type: "button", class: "btn", textContent: "Back" });
-  const approve = el("button", { type: "button", class: "btn primary", textContent: "Give access · Touch ID" });
-  let busy = false, args = null, view = null;
-  const setBusy = (on) => {
-    busy = on;
-    dlg.querySelectorAll("button, input, select").forEach((n) => { n.disabled = on; });
-  };
-  // "bad request": the running daemon does not know portal grants. Hide the button for good.
-  const fail = (box, err) => {
-    const text = String(err instanceof Error ? err.message : err);
-    if (text.startsWith("bad request")) {
-      portalGrantUnsupported = true;
-      box.textContent = "The running Karambit daemon is older than this app. Restart Karambit, then try again.";
-      renderAwsPage();
-    } else box.textContent = text;
-  };
-  dlg.addEventListener("cancel", (e) => { if (busy) e.preventDefault(); });
-
-  // Step 2 is drawn from the daemon's answer only, never from the form.
-  const drawPreview = (v) => {
-    const text = (x) => typeof x === "string";
-    if (!v || typeof v !== "object" || !Array.isArray(v.profiles) || !v.profiles.length || !text(v.digest) || !v.digest
-      || !text(v.portal) || !text(v.prompt) || typeof v.names_in_prompt !== "boolean" || !text(v.grantee_label) || !text(v.scope_label)
-      || !Number.isFinite(Number(v.hours)) || !Number.isFinite(Number(v.expires))
-      || !Array.isArray(v.skipped_public) || !v.skipped_public.every(text)
-      || !v.profiles.every((p) => p && typeof p === "object" && text(p.name) && text(p.account) && text(p.role))) {
-      throw new Error("The daemon sent an answer this app can't read. Restart Karambit, then try again.");
-    }
-    const summaryPrompt = v.names_in_prompt === false;
-    step2.replaceChildren(
-      el("p", { textContent: `${plural(v.profiles.length, "profile")} in portal ${v.portal}` }),
-      el("div", { class: "sso-import-list" }, el("ul", { class: "request-secrets" }, ...v.profiles.map((p) => el("li", { class: "request-secret" },
-        el("span", { class: "mono", textContent: p.name }),
-        el("span", { class: "small muted", textContent: `${p.account} / ${p.role}` }),
-        levelBadge({ name: p.name, tier: p.tier, agent_allowed: p.agent_allowed, public: false }))))),
-      v.skipped_public.length ? el("p", { class: "small muted", textContent: `Not included (Public, no access is needed): ${v.skipped_public.join(", ")}` }) : null,
-      el("p", { class: "small", textContent: `For ${v.grantee_label} · ${hoursLabel(Number(v.hours))} · ${v.scope_label ? "Limits: " + v.scope_label : "No limits"} · ${endsAt(Number(v.expires))}` }),
-      el("p", { class: "small muted", textContent: "A snapshot: profiles that you add or import later are not included." }),
-      summaryPrompt ? el("p", { class: "small", textContent: "The Touch ID prompt does not list the names. Read this list before you approve." }) : null,
-      el("p", { class: "muted small", textContent: `Touch ID will show: “${v.prompt}” for “${v.grantee_label}”` }),
-      error2, el("div", { class: "actions" }, back, approve));
-  };
-
-  show.onclick = async () => {
-    if (!uses.reportValidity()) return;
-    error1.textContent = "";
-    const next = { portal, to: agent.value, hours: Number(hours.value), cwd: folder.value.trim() || null,
-      cmds: programs.value.split(",").map((x) => x.trim()).filter(Boolean), maxUses: Number(uses.value) || null };
-    show.disabled = true;
-    try {
-      const answer = await invoke("portal_grant_preview", next);
-      drawPreview(answer);
-      args = next; view = answer;
-    } catch (err) {
-      fail(error1, err);
-      return;
-    } finally { show.disabled = false; }
-    error2.textContent = "";
-    step1.hidden = true; step2.hidden = false;
-    back.focus();
-  };
-  back.onclick = () => {
-    error1.textContent = "";
-    step2.hidden = true; step1.hidden = false;
-    show.focus();
-  };
-  approve.onclick = async () => {
-    error2.textContent = "";
-    // The grant changes lease state: stop a running metadata poll from overwriting it.
-    invalidateSecretMetadata();
-    setBusy(true);
-    let r;
-    try {
-      r = await call("portal_grant", { ...args, digest: view.digest }, approve);
-    } catch (err) {
-      fail(error2, err);
-      return;
-    } finally { setBusy(false); }
-    const first = Array.isArray(r) && r[0] && typeof r[0] === "object" ? r[0] : null;
-    toast(first ? `Temporary access to ${plural(r.length, "profile")} of ${portal} for ${first.to_label}: ${durShort(first.remaining)}` : `Temporary access given for ${portal}`);
-    dlg.close();
-    try { await loadSecrets(); } catch { /* call() already showed the error */ }
-    loadSsoStatus();
-  };
-
-  const close = el("button", { type: "button", class: "ibtn dialog-close", "aria-label": "Close temporary access", onclick: () => dismissDialog(dlg) }, icon(ICON_CLOSE));
-  dlg.append(close, el("h2", { id: "portal-grant-title", textContent: `Temporary access · ${portal}` }), step1, step2);
-  dlg.addEventListener("close", () => dlg.remove(), { once: true });
-  document.body.append(dlg); openDialog(dlg);
-  agent.focus();
 }
 
 // "Stay signed in for": a per-portal cap on how long one sign-in lasts. Shorter applies
@@ -2910,23 +3404,92 @@ async function loadStatusPage() {
   renderLeases(d.leases || []);
 }
 
+// Status page: "Show names" lists that are open, keyed by agent and grant, so a refresh keeps them open.
+const openLeaseSets = new Set();
+
+// One entry per agent, sorted by name: { key, who, to, sets }. A set is one line of the page: a YOLO row alone,
+// or the other rows of that agent that one grant made (same end, same limits). Sets are sorted by end.
+function groupLeaseSets(leases) {
+  const byAgent = new Map(), text = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+  for (const l of leases) {
+    const key = granteeValue(l.to);
+    if (!byAgent.has(key)) byAgent.set(key, { key, who: granteeName(l.to), to: l.to, sets: new Map() });
+    const sets = byAgent.get(key).sets, id = l.yolo ? `yolo:${l.name}` : `${l.expires}|${leaseScopeLine(l.scope || {})}`;
+    if (!sets.has(id)) sets.set(id, { id, yolo: !!l.yolo, items: [], expires: l.expires });
+    sets.get(id).items.push(l);
+  }
+  return [...byAgent.values()].sort((a, b) => text(a.who, b.who) || text(a.key, b.key))
+    .map((a) => ({ ...a, sets: [...a.sets.values()].map((s) => ({ ...s, items: s.items.sort((x, y) => text(x.name, y.name)) }))
+      .sort((x, y) => x.expires - y.expires || text(x.id, y.id)) }));
+}
+
 function renderLeases(leases) {
-  $("status-leases-count").textContent = leases.length ? `${leases.length} active` : "";
-  // One row per agent and secret: the same secret can appear twice, and End ends only that row.
-  $("status-leases").replaceChildren(...(leases.length ? leases.map((l) => {
-    const meta = secrets.find((x) => x.name === l.name);
-    const who = granteeName(l.to);
+  const agents = groupLeaseSets(leases), open = new Set(agents.flatMap((a) => a.sets.map((s) => `${a.key}|${s.id}`)));
+  for (const k of openLeaseSets) if (!open.has(k)) openLeaseSets.delete(k);
+  $("status-leases-count").textContent = leases.length ? `${plural(agents.length, "agent")} · ${plural(new Set(leases.map((l) => l.name)).size, "item")}` : "";
+  let listSeq = 0;
+  // One head row per agent with more than one row, then the agent's grants. Each End ends only that line.
+  $("status-leases").replaceChildren(...(agents.length ? agents.flatMap((a) => [...leaseHeadRow(a), ...a.sets.flatMap((s) => leaseSetRows(a, s, () => ++listSeq))])
+    : [el("div", { class: "lrow empty", textContent: "No temporary access right now." })]));
+}
+
+async function reloadAfterEnd() { await loadSecrets(); loadStatusPage(); }
+
+// "pi · 2 grants · 5 items" and End all for that agent, only when the agent has more than one row.
+function leaseHeadRow(agent) {
+  const { who, to, sets } = agent, rows = sets.flatMap((s) => s.items), folderRows = rows.filter((l) => l.yolo), ordinary = rows.filter((l) => !l.yolo);
+  if (rows.length < 2) return [];
+  const endAll = el("button", { type: "button", class: "btn sm danger-ghost", textContent: "End all", "aria-label": `End all temporary access for ${who}` });
+  endAll.addEventListener("click", async () => {
+    if (!(await confirmDialog(`End all temporary access for ${who}?`, [`${who} loses temporary access to ${plural(rows.length, "item")} now.`,
+      folderRows.length ? `This also ends YOLO for ${who} on ${folderRows.map((l) => l.name).join(", ")}.` : ""].filter(Boolean), "End all"))) return;
+    try {
+      if (ordinary.length) await call("lease_revoke", { names: [...new Set(ordinary.map((l) => l.name))], to }, endAll);
+      for (const l of folderRows) await call("yolo_end", { path: l.name.replace(/\/$/, ""), to }, endAll);
+      toast("Temporary access ended");
+    } catch { /* toast shown */ }
+    await reloadAfterEnd();
+  });
+  return [el("div", { class: "lrow lhead" }, el("span", { class: "t2" }, el("span", { class: "mono", textContent: who }),
+    el("small", { textContent: `${plural(sets.length, "grant")} · ${plural(rows.length, "item")}` })), endAll)];
+}
+
+// The row of one grant set, and (for several items) the list of names under it. `nextId` gives the id of that list.
+function leaseSetRows(agent, set, nextId) {
+  const { who, to } = agent, items = set.items, soonest = items.reduce((a, b) => (a.expires < b.expires ? a : b));
+  if (items.length === 1) {
+    const l = items[0], meta = secrets.find((x) => x.name === l.name);
     const end = el("button", { type: "button", class: "btn sm danger-ghost", textContent: "End", "aria-label": `End ${l.yolo ? "YOLO" : "temporary access"} for ${who} to ${l.name}` });
     end.addEventListener("click", async () => {
       try { await (l.yolo ? call("yolo_end", { path: l.name.replace(/\/$/, ""), to: l.to }, end) : call("lease_revoke", { names: [l.name], to: l.to }, end)); toast(l.yolo ? "YOLO ended" : "Temporary access ended"); } catch { return; }
-      await loadSecrets(); loadStatusPage();
+      await reloadAfterEnd();
     });
-    return el("div", { class: "lrow" },
+    return [el("div", { class: "lrow" },
       el("span", { class: "gly", "aria-hidden": "true" }, levelGlyph(meta ? accessOf(meta) : "agents-touch")),
-      el("span", { class: "t2" }, el("span", { class: "mono", style: "font-size:13px", textContent: l.name }), l.yolo ? el("span", { class: "tag yolo", textContent: "YOLO", style: "margin-left:8px" }) : null,
-        el("small", { textContent: l.yolo ? `${who} · everything in ${l.name}` : [who, `used ${l.uses || 0}×`, leaseScopeLine(l.scope || {})].join(" · ") })),
-      el("span", { class: "hint", textContent: `${durShort(l.remaining)} left` }), end);
-  }) : [el("div", { class: "lrow empty", textContent: "No temporary access right now." })]));
+      el("span", { class: "t2" }, el("span", { class: "mono", textContent: l.name }), l.yolo ? el("span", { class: "tag yolo", textContent: "YOLO" }) : null,
+        el("small", { textContent: l.yolo ? leaseText([l], { who, yolo: true }) : leaseText([l], { who }) })),
+      el("span", { class: "hint", textContent: `${durShort(l.remaining)} left` }), end)];
+  }
+  const key = `${agent.key}|${set.id}`, listId = `lset-${nextId()}`, shown = openLeaseSets.has(key);
+  const toggle = el("button", { type: "button", class: "btn sm", textContent: shown ? "Hide names" : "Show names", "aria-expanded": String(shown), "aria-controls": listId });
+  const list = el("ul", { class: "request-secrets lset-names", id: listId, hidden: !shown },
+    ...items.map((l) => el("li", { class: "request-secret" }, el("span", { class: "mono", textContent: l.name }))));
+  toggle.addEventListener("click", () => {
+    const on = list.hidden;
+    list.hidden = !on;
+    toggle.setAttribute("aria-expanded", String(on));
+    toggle.textContent = on ? "Hide names" : "Show names";
+    if (on) openLeaseSets.add(key); else openLeaseSets.delete(key);
+  });
+  const end = el("button", { type: "button", class: "btn sm danger-ghost", textContent: "End", "aria-label": `End temporary access for ${who} to ${plural(items.length, "item")}` });
+  end.addEventListener("click", async () => {
+    try { await call("lease_revoke", { names: items.map((l) => l.name), to }, end); toast(`Ended temporary access to ${plural(items.length, "item")}`); } catch { return; }
+    await reloadAfterEnd();
+  });
+  return [el("div", { class: "lrow" },
+    el("span", { class: "gly", "aria-hidden": "true" }, clockGlyph()),
+    el("span", { class: "t2" }, el("span", { class: "mono", textContent: plural(items.length, "item") }), el("small", { textContent: leaseText(items, { who, count: false }) })),
+    el("span", { class: "hint", textContent: `${durShort(soonest.remaining)} left` }), toggle, end), list];
 }
 
 // Read-only view of cfg.policy: { rules: [{subject:{secret|tool|egress}, action, who, effect}], tags: {pattern: tier} }.
@@ -3533,7 +4096,7 @@ function inspectorTemporaryAccess(s) {
         try { await call("lease_revoke", { names: [s.name], to: l.to }, end); await loadSecrets(); } catch { /* toast shown */ }
       } });
       return el("div", { class: "lrow" }, el("span", { class: "t2" }, el("span", { class: "mono", textContent: who }),
-        el("small", { textContent: `${durShort(l.remaining)} left · used ${l.uses || 0}× · ${scopeLabel(l.scope) || "No program or folder limits"}` })), end);
+        el("small", { textContent: `${durShort(l.remaining)} left · ${leaseText([l])}` })), end);
     }),
     ...yoloAccessRows(s),
     ...(!held.length && !yolosFor(s).length && !yoloError ? [el("p", { class: "small", textContent: "No temporary access" })] : [])
@@ -3894,7 +4457,13 @@ $("audit-secret").addEventListener("keydown", (e) => {
   e.target.value = "";
   applyAuditFilter();
 });
-$("lease-grant").addEventListener("click", grantLease);
+$("lease-grant").addEventListener("click", () => (detail?.kind === "set" ? reviewGrant() : grantLease()));
+$("grant-confirm").addEventListener("click", grantLease);
+$("grant-back").addEventListener("click", grantBack);
+$("grant-list").addEventListener("change", onGrantListChange);
+$("grant-all").addEventListener("change", onGrantAll);
+$("grant-filter").addEventListener("input", onGrantFilter);
+$("grant-picker").addEventListener("keydown", onGrantKeydown);
 $("leases-end-all").addEventListener("click", async () => {
   const n = secrets.filter((s) => leasesOf(s).length).length + Object.keys(yolos).filter((p) => folderYolos(p).length).length;
   const endAllNote = endAllYoloNote(Object.keys(yolos).flatMap(folderYolos));
@@ -3905,9 +4474,7 @@ $("leases-end-all").addEventListener("click", async () => {
   } catch { /* toast shown */ }
   loadSecrets();
 });
-$("lease-end-all").addEventListener("click", () => {
-  endLeases(detailEndPatterns(), null, $("lease-end-all"));
-});
+$("lease-end-all").addEventListener("click", endAllInDialog);
 $("lease-to").addEventListener("change", syncLeaseControls);
 $("status-refresh").addEventListener("click", loadStatusPage);
 $("more-close").append(icon(ICON_CLOSE));
@@ -3928,8 +4495,11 @@ for (const id of ["block-agents-menu", "block-agents-settings"]) {
 }
 $("lease-require-touch").addEventListener("click", requireTouchInstead);
 $("exposure-clear").addEventListener("click", clearExposure);
-$("detail-close").addEventListener("click", () => $("detail-dialog").close());
-$("detail-dialog").addEventListener("close", () => { detail = null; renderInspector(); });
+$("detail-close").addEventListener("click", () => { if (!grantBusy) $("detail-dialog").close(); });
+$("detail-dialog").addEventListener("cancel", onDetailCancel);
+$("detail-dialog").addEventListener("close", () => { detail = null; resetGrantFlow(); renderInspector(); });
+$("lease-form").addEventListener("input", onLeaseFormInput);
+$("lease-cwd-add").addEventListener("click", addLeaseFolder);
 $("settings-form").addEventListener("submit", saveSettings);
 $("settings-form").addEventListener("input", (e) => {
   e.target.removeAttribute("aria-invalid");

@@ -237,8 +237,9 @@ separate 12-digit account ids with commas.
   A lease adds nothing for an Agents · no prompt profile: agents can already use it. The audit log records one
   `portal-grant` event with the portal, grantee, hours, limits and profile names. A daemon older than the
   command does not know the request: the CLI says so and how to restart it.
-- **App.** **Temporary access**, next to **Import roles** and **Sign out** on a signed-in portal in the AWS view,
-  opens a dialog with the same steps. It always covers the whole portal: it has no account choice.
+- **App.** **Give access**, next to **Import roles** and **Sign out** on a signed-in portal in the AWS view,
+  opens a dialog with a list of the profiles by account. Select the whole portal, whole accounts or single
+  profiles. A Review step shows the list and the Touch ID text before the prompt.
 
 ### A whole folder
 

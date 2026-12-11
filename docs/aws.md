@@ -124,7 +124,7 @@ karambit lease grant --portal main --account 111111111111,222222222222 --to clau
 
 The grant covers all profiles of the portal except Public ones, including Only me + Touch ID profiles. It is a
 snapshot: a profile that you add or import later is not covered, so run the command again. The CLI prints the
-profiles before the Touch ID prompt, and the app shows them in **Temporary access** on a signed-in portal.
+profiles before the Touch ID prompt, and the app shows them in **Give access** on a signed-in portal.
 Read that list: for a long list the prompt shows only a count and the portal name. See
 [a whole AWS portal](reference.md#a-whole-aws-portal).
 
