@@ -581,6 +581,19 @@ async fn lease_revoke(names: Vec<String>, to: Option<karambit_core::lease::Grant
     }.map_err(e)?))
 }
 
+/// Pending access requests from agents. No prompt. Empty when no daemon runs or it is an older one.
+#[tauri::command]
+async fn access_requests() -> R<Value> {
+    Ok(json!(karambit()?.access_requests().map_err(e)?))
+}
+
+/// Approve or deny one access request. Approve makes the daemon ask for Touch ID;
+/// nothing in the page can approve without that prompt.
+#[tauri::command]
+async fn access_request_decide(id: String, approve: bool) -> R<Value> {
+    karambit()?.access_request_decide(&id, approve).map_err(e)
+}
+
 /// Recent audit events for one secret, newest first.
 #[tauri::command]
 async fn activity(name: String, limit: usize) -> R<Value> {
@@ -678,7 +691,7 @@ fn main() {
         .manage(Paper::default())
         .invoke_handler(tauri::generate_handler![
             status, status_full, doctor, aws_whoami, policy_explain, profile_preview, profile_trust, profile_list, init, list, add, block_agents, paper_new, paper_confirm, paper_cancel, backup_verify, paper_check_row, recover, set_policy, rename, remove, copy_secret, audit, get_config, set_config, agents_discover, aws_add, aws_show,
-            yolo_start, yolo_end, yolo_list, lease_grant, lease_revoke, lease_revoke_all, activity, public_values, keys_upgrade, aws_add_sso, sso_discover, aws_import_sso, sso_status, sso_logout, sso_portal_add,
+            yolo_start, yolo_end, yolo_list, lease_grant, lease_revoke, lease_revoke_all, access_requests, access_request_decide, activity, public_values, keys_upgrade, aws_add_sso, sso_discover, aws_import_sso, sso_status, sso_logout, sso_portal_add,
             sso_portal_remove, sso_portal_limit, sso_login, sso_login_cancel, sso_open_browser,
             source_kinds, source_list, source_add, source_retarget, source_remove, classify_reference
         ])
