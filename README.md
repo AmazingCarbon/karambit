@@ -87,7 +87,8 @@ Karambit. Use a Touch ID access level for important secrets.
 
 - **Temporary access (a lease).** Let an agent use a secret for a limited time. You can also limit
   the command and number of uses. A secret holds one lease per agent, up to 8. A new grant replaces
-  only that agent's lease. See [lease commands and limits](docs/reference.md#leases-daemon).
+  only that agent's lease. Repeat `--cwd` to allow up to 8 working folders in one grant.
+  See [lease commands and limits](docs/reference.md#leases-daemon).
 - **Access requests.** An agent can ask for temporary access with `karambit request`. You see the
   secret names, their access levels, the requesting agent and the limits in the app or with
   `karambit request approve ID`. You approve with one Touch ID. The access is for that agent session
@@ -97,6 +98,10 @@ Karambit. Use a Touch ID access level for important secrets.
   every non-public profile of a signed-in SSO portal with one Touch ID, including Only me profiles. Add
   `--account ID` for some accounts. It covers the profiles that exist now.
   See [a whole AWS portal](docs/reference.md#a-whole-aws-portal).
+- **A whole folder of secrets.** `karambit lease grant --folder deploy --to claude --hours 2 --cwd ~/code/myapp`
+  gives the chosen agent temporary access to every non-public secret in the folder with one Touch ID,
+  including Only me secrets. The limits of `lease grant` apply. It covers the secrets that exist now, not
+  secrets added later. See [a whole folder](docs/reference.md#a-whole-folder).
 - **YOLO for a folder.** One Touch ID gives the chosen agent temporary access to non-public keys
   below a folder, including Only me keys. It also covers keys added or moved there later through
   Karambit. Stored access levels and output redaction stay unchanged. YOLO ends on expiry, End,

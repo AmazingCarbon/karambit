@@ -143,6 +143,8 @@ karambit lease grant 'deploy/*' --hours 3 --to pi --cwd ~/code/myapp --cmd curl 
 karambit lease grant 'deploy/*' --to pi --cmd /opt/homebrew/bin/node --script ./deploy.js   # interpreter + script
 karambit lease grant --portal main --to pi --hours 2 --cwd ~/code/myapp       # every profile of an AWS SSO portal
 karambit lease grant --portal main --account 111111111111,222222222222 --to pi   # only these accounts
+karambit lease grant stripe/live-key --to claude --hours 2 --cwd ~/code/api --cwd ~/code/web   # two folders
+karambit lease grant --folder deploy --to claude --hours 2 --cwd ~/code/myapp   # every secret in a folder
 karambit lease ls ; karambit lease revoke 'deploy/*' ; karambit lease revoke 'deploy/*' --to pi
 karambit daemon status ; karambit daemon stop      # stop = every lease ends
 ```
@@ -170,8 +172,26 @@ karambit daemon status ; karambit daemon stop      # stop = every lease ends
 - Caller identity uses capability (2) (`LOCAL_PEERTOKEN` audit token); cwd, ancestry and env inspection use (3). Agent classification still uses heuristic process/env markers.
 - Granting is human-only + one Touch ID. Folder leases cover secrets that exist at grant time only, and replace only the same grantee's lease on each.
 - Blocking agents, turning Touch ID on, overwriting or deleting a secret ends its leases.
-- Scope: `--cwd` (agent's working dir), `--cmd` (program path pinned with its SHA-256; shells and
-  command wrappers refused), `--max-uses`.
+- Scope: `--cwd` (agent's working dir; repeat it for up to 8 folders), `--cmd` (program path pinned with its
+  SHA-256; shells and command wrappers refused), `--max-uses`.
+- **Several folders.** `--cwd` can be given several times, with names, `--portal` and `--folder`. The limit
+  passes when the agent's working folder (the kernel reports it) is under any of the folders. For a
+  `karambit run` launch, the agent's working folder and the launch's working folder must both be under the
+  same listed folder. At most 8 folders, and each must exist. Karambit keeps the canonical paths (symbolic
+  links resolved at grant time), sorted, without duplicates and without a folder that is inside another
+  listed folder. A lease is held per secret and per grantee, so a second grant to the same agent for the same
+  secret replaces the first. To let one agent work in two project folders, give both folders in one grant.
+- The Touch ID prompt lists every folder: `in 2 folders: /path/a, /path/b` (one folder stays `in /path/a`).
+  Karambit never shortens or counts folders. If the limits text (folders, commands and uses together) is
+  longer than the 120-character field, the grant is refused before any prompt and the message gives the
+  length. Give fewer folders, or one parent folder that holds them. Two folders of about 50 characters each
+  fit, or three of about 34 characters each. A folder with a comma in its path cannot be in a list of
+  folders, because the prompt separates folders with commas. Alone it is accepted.
+- `lease ls` and the grant output print every folder. With `--json`, the scope has `cwd` (a string) for
+  one folder and `cwds` (an array of strings) for several.
+- A daemon older than this feature refuses a grant with several folders: it gives nothing, and never gives
+  the access without the folder limit. The CLI says that the running daemon is older. Run
+  `karambit daemon stop`; the next command starts the new daemon. A grant with one folder works with both.
 - Interpreters (`node`, `python*`, `ruby`, `perl`, `php`, `deno`, `bun`, `java`, `osascript`, `lua`,
   `Rscript`, `pwsh`) are refused as a bare `--cmd`, since `node -e ...` runs anything. Use
   `--cmd INTERPRETER --script FILE[,FILE]` (repeatable): the lease then matches only that interpreter
@@ -220,6 +240,34 @@ separate 12-digit account ids with commas.
 - **App.** **Temporary access**, next to **Import roles** and **Sign out** on a signed-in portal in the AWS view,
   opens a dialog with the same steps. It always covers the whole portal: it has no account choice.
 
+### A whole folder
+
+`lease grant --folder NAME` gives one grantee temporary access to every secret in the folder `NAME` (nested
+folders included), with one Touch ID. The limits are the same: `--to`, `--hours`, `--cwd` (repeatable),
+`--cmd`, `--script` and `--max-uses`. `--folder` cannot be used with secret names, `--portal` or `--account`.
+
+- **What it covers.** Every access level except Public, including Only me secrets: one Touch ID then lets
+  the grantee use them for the time of the lease, inside the limits. Public secrets need no lease and are
+  listed as not included. `aws/` and `sources/` are refused. For AWS profiles use `lease grant --portal`.
+  Human-only like `lease grant`: agent and SSH callers are refused.
+- **The daemon makes the list.** The request carries the folder name, never secret names. The CLI first prints
+  each secret with its access level, the grantee, the limits, the end time and the Touch ID text. Then the
+  daemon asks for Touch ID. A digest binds the grant to that list: if a secret of the folder is added,
+  removed or changed, or a level or a limit changes, between the list and the approval (also while the prompt
+  is open), nothing is given. Run the command again.
+- **One prompt.** It is the lease grant prompt: `N secrets: a, b, c`. If the names do not fit the 120-character
+  field, the daemon writes a summary from its own listing, for example `14 secrets in folder deploy`. Read the
+  list in the CLI before you approve. So `--folder` works for a large folder where `lease grant 'deploy/*'` is
+  refused ("too many secrets for one prompt"): with a glob the CLI sends a list of names, and a count alone
+  would not tell you which names you approve.
+- **All or nothing.** If one secret cannot get the lease (for example it already has 8 leases), nothing is given.
+- **A snapshot.** A secret that you add to the folder later is not covered: run the command again. This is
+  not YOLO. `yolo start FOLDER` is a live rule that also covers secrets added later, and it has no folder,
+  command or use limits. `--folder` is a snapshot with limits.
+- **Result.** Each secret has an ordinary lease. The audit log records one `folder-grant` event with the folder
+  and the secret names. A daemon older than the command does not know the request: the CLI says so. Run
+  `karambit daemon stop` to restart it.
+
 ### Access requests
 
 ```sh
@@ -232,8 +280,8 @@ karambit request ls ; karambit request approve ID ; karambit request deny ID    
   detected only from an environment marker cannot file. A human gets a message that points to
   `karambit lease grant`. A blocked agent is refused like every other request.
 - **What it names.** Exact names of existing secrets, at most 32. No globs, no `sources/` names. Public and
-  Agents secrets are refused: they need no approval. `--hours` (default 3, max 168), `--cwd`, `--cmd`
-  (at most 8), `--script` and `--uses` are the same limits as `lease grant`.
+  Agents secrets are refused: they need no approval. `--hours` (default 3, max 168), `--cwd` (one folder;
+  `lease grant` takes several), `--cmd` (at most 8), `--script` and `--uses` are the same limits as `lease grant`.
 - **No free text.** The agent cannot add a message. The daemon fills in everything the user sees: the secret
   names with their access levels, the requester (agent kind, process id, session id, working folder and
   process chain, read from the kernel), the hours and the limits.

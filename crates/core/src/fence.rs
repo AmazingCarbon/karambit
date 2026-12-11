@@ -32,7 +32,7 @@ pub enum Verb {
     /// `get`: disclosure of a non-public secret. The daemon unlock path stays governed
     /// by policy (`agent_allowed` plus fresh approval), so this row is CLI only.
     Get,
-    /// Grant a lease (`lease grant`, raw `GrantLease`, legacy wire `Grant`, and the portal grant with its preview).
+    /// Grant a lease (`lease grant`, raw `GrantLease`, legacy wire `Grant`, and the portal and folder grants with their previews).
     LeaseGrant,
     /// Populate the human self-lease cache.
     HumanUnlock,
@@ -190,7 +190,7 @@ pub(crate) fn request_verb(req: &Req) -> Option<Verb> {
         Req::SsoLogout { .. } => Some(Verb::SsoLogout),
         Req::RunUnredacted { .. } => Some(Verb::NoRedact),
         Req::Shutdown => Some(Verb::DaemonStop),
-        Req::Grant { .. } | Req::GrantLease { .. } | Req::YoloStart { .. } | Req::AccessRequestList | Req::AccessRequestDecide { .. } | Req::PortalGrantPreview { .. } | Req::PortalGrant { .. } => Some(Verb::LeaseGrant),
+        Req::Grant { .. } | Req::GrantLease { .. } | Req::YoloStart { .. } | Req::AccessRequestList | Req::AccessRequestDecide { .. } | Req::PortalGrantPreview { .. } | Req::PortalGrant { .. } | Req::FolderGrantPreview { .. } | Req::FolderGrant { .. } => Some(Verb::LeaseGrant),
         Req::HumanUnlock { .. } => Some(Verb::HumanUnlock),
         Req::Call { .. } | Req::Ping | Req::StatusSelftest | Req::PubKeys | Req::ChangePolicy { .. } | Req::ChangeConfig { .. }
         | Req::Unlock { .. } | Req::Copy { .. } | Req::Use { .. } | Req::LaunchPrepare { .. }

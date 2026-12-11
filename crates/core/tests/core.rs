@@ -284,7 +284,7 @@ fn lease_grantee_and_scope() {
     assert!(!Grantee::Human.covers(&pi), "human lease never covers an agent");
     assert_eq!(serde_json::from_str::<Grantee>(&serde_json::to_string(&Grantee::Human).unwrap()).unwrap(), Grantee::Human);
     // Scope labels + canonical dirs.
-    let s = Scope { cwd: Some("/tmp".into()), cmds: vec!["aws".into()], max_uses: Some(3) };
+    let s = Scope { cwd: Some("/tmp".into()), cmds: vec!["aws".into()], max_uses: Some(3), ..Default::default() };
     assert_eq!(s.label(), "in /tmp, only aws, 3 uses");
     assert!(Scope::default().is_empty());
     assert_eq!(canon_dir("/tmp/"), std::fs::canonicalize("/tmp").unwrap().to_string_lossy());

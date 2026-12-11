@@ -112,7 +112,7 @@ fn accounts_fixture(label: &str) -> (Paths, Ctx) {
     }
     (p, st)
 }
-fn limits() -> Scope { Scope { cwd: Some(std::env::temp_dir().to_string_lossy().into_owned()), cmds: vec!["/usr/bin/true".into()], max_uses: Some(3) } }
+fn limits() -> Scope { Scope { cwd: Some(std::env::temp_dir().to_string_lossy().into_owned()), cmds: vec!["/usr/bin/true".into()], max_uses: Some(3), ..Scope::default() } }
 fn error_of(r: Result<Value>) -> String { format!("{:#}", r.unwrap_err()) }
 
 #[test]
@@ -739,5 +739,42 @@ fn the_digest_binds_the_filter() {
     let r = send(&p, &st, human(), grant_req_in(PORTAL, &[acct(1), acct(1)], &any, 1.0, &Scope::default(), &digest)).unwrap();
     clear_hooks();
     assert_eq!((calls.get(), r["leases"].as_array().unwrap().len()), (1, 2));
+    std::fs::remove_dir_all(&p.root).unwrap();
+}
+
+#[test]
+fn several_folders_in_a_portal_grant_and_the_digest_binds_them() {
+    let (p, st) = standard("pg-folders");
+    // The limits text of a grant is at most 120 characters: two long temp paths would not fit, so these are short system folders.
+    let (a, b, c) = ("/usr/bin".to_string(), "/usr/lib".to_string(), "/usr/sbin".to_string());
+    let at = |folders: &[&String]| { let mut s = Scope::default(); s.set_folders(folders.iter().map(|f| f.to_string()).collect()); s };
+    let any = Grantee::Any;
+    forbid_prompts();
+    let two = preview(&p, &st, &any, 1.0, &at(&[&a, &b]));
+    assert_eq!((two.scope.cwd.clone(), two.scope.cwds.clone()), (None, vec![a.clone(), b.clone()]));
+    assert!(two.scope_label.starts_with("in 2 folders: "), "{}", two.scope_label);
+    // Another folder list, one folder, or none is another digest.
+    for other in [at(&[&a]), at(&[&a, &c]), Scope::default()] {
+        assert_ne!(preview(&p, &st, &any, 1.0, &other).digest, two.digest);
+    }
+    // The same canonical list in another order, or with a repeat, is the same digest.
+    for same in [at(&[&b, &a]), at(&[&a, &b, &a])] {
+        assert_eq!(preview(&p, &st, &any, 1.0, &same).digest, two.digest);
+    }
+    // The digest of [a, b] does not give [a, c]: refused before any prompt, and nothing is stored.
+    let e = error_of(send(&p, &st, human(), grant_req(PORTAL, &any, 1.0, &at(&[&a, &c]), &two.digest)));
+    assert!(e.contains("changed since the list was shown"), "{e}");
+    assert_eq!(lease_count(&st), 0);
+    clear_hooks();
+    // The matching scope is granted, and every lease holds both folders.
+    let (r, calls) = grant_after_preview(&p, &st, &any, 1.0, &at(&[&a, &b]));
+    let leases: Vec<LeaseView> = serde_json::from_value(r.unwrap()["leases"].clone()).unwrap();
+    assert_eq!((leases.len(), calls.get()), (3, 1));
+    {
+        let g = st.lock().unwrap();
+        assert_eq!(g.leases.all().count(), 3);
+        for h in g.leases.all() { assert_eq!((h.scope.cwd.clone(), h.scope.cwds.clone()), (None, vec![a.clone(), b.clone()]), "{}", h.info.name); }
+    }
+    for l in &leases { assert_eq!(l.scope.cwds, vec![a.clone(), b.clone()]); }
     std::fs::remove_dir_all(&p.root).unwrap();
 }
