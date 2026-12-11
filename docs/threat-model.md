@@ -147,7 +147,7 @@ any. Nothing in that column is implemented yet.
 | #6 | **No-prompt keys are usable by any process running as you.** `open.key` and `agent.key` are files; the Secure Enclave binds them to this Mac, not to Karambit. A 20-line foreign program using CryptoKit decrypted no-prompt secrets without Karambit (verified in testing). So Public and Agents-level secrets are readable by any code you run outside a jail. | limit #6; README Limits | Keychain ACL spike, code-signature check: not implemented. Separate macOS user: not implemented. Mode B jail hides blobs only for jailed trees. |
 | #8 | **Injected env is readable by same-user processes** while the child runs (for example `ps -E`). AWS-profile delivery (`aws <PROFILE>`/`run --aws`) uses the loopback endpoint instead; ordinary `run -e`, including AWS-named variables, uses the env (`cmd_run`). | `shim.rs` explicit target envp; limit #8 | `--file`/pipe delivery is not implemented; the doctor can check sibling env |
 | #9 | **Redaction is defeated by re-encoding.** It matches literal bytes (plus 16-byte fragments for long values). base64, hex, URL-encoding, splitting with inserted bytes, or short values are not caught. Redaction firing does not prove a leak; redaction not firing does not prove safety. | `redact.rs`; limit #9 | encoding-aware redaction + short-value warnings: not implemented |
-| #12 | **AWS SSO access levels are daemon-enforced, not Secure Enclave-enforced.** One SSO session can mint any role the user has in that portal. The daemon enforces levels from what you approved at login, not from vault files. It holds against agents that go through Karambit or the daemon socket; a process able to read daemon memory could take SSO tokens (a same-user `lldb` attach was refused in an earlier macOS 26 check, not re-run for each build; reading SSO tokens from daemon memory was not tested). Role credentials already handed out stay valid at AWS until their own expiry after a sign-out or limit. | limit #12; README §AWS SSO | by design; no step |
+| #12 | **AWS SSO access levels are daemon-enforced, not Secure Enclave-enforced.** One SSO session can mint any role the user has in that portal. The daemon enforces levels from what you approved at login, not from vault files. It holds against agents that go through Karambit or the daemon socket; a process able to read daemon memory could take SSO tokens (a same-user `lldb` attach was refused in an earlier macOS 26 check, not re-run for each build; reading SSO tokens from daemon memory was not tested). An Only me + Touch ID SSO profile is served to a detected agent only while that agent holds a per-key lease for the profile (from `lease grant` or an approved access request); this too is a daemon check. Role credentials already handed out stay valid at AWS until their own expiry after a sign-out or limit. | limit #12; README §AWS SSO | by design; no step |
 | #13 | Secrets Manager values a child fetches itself are not redacted (section 3). Open. | limit #13 | Mode C or read-only roles |
 
 Other limits, same source, all open in release 0.1.0:
@@ -190,6 +190,9 @@ Other limits, same source, all open in release 0.1.0:
   (`NODE_OPTIONS`, `PYTHONSTARTUP`, ...) are not covered; the hash-to-exec race remains.
 - **Lease grant prompt is never truncated**: the grant and human-unlock prompts list
   `N secrets: names`; a names list or scope that exceeds the helper's 120-character field is refused.
+  An approved access request whose names do not fit shows the daemon-built `N secrets (request ID)`
+  instead of the names; the names are then only in the app and in the `karambit request approve`
+  output, shown before the prompt.
 - **Lease `--cmd` scope trusts the program path the client reports** (#2, partial): a
   guardrail, not a guarantee (`main.rs:resolve_program`, `lib.rs:unlock` passes `run_cmd`).
   Kernel-reported path and argv/exe-hash binding: implemented (see bound redemption below).
@@ -225,6 +228,17 @@ Other limits, same source, all open in release 0.1.0:
   block agents, or stop the daemon. It also ends on expiry or daemon restart. Stored access levels,
   encryption and output redaction are unchanged (`daemon.rs:end_temporary`, `Req::Revoke`; see
   [reference](reference.md#yolo-for-a-folder)).
+- **Access requests let a detected agent ask for approval at a time it chooses.** The agent picks the
+  exact secret names, the hours, the limits and when it asks. It adds no text. It does not control the
+  access levels, the requester identity or the grantee: the daemon reads them from the vault files and the
+  kernel, and the grantee is always the requesting session (`daemon.rs:access_request_file`). Guards:
+  approve and deny are human-only (CLI and daemon fence, `fence::request_verb`), one Touch ID through
+  `grant_leases`, single use, 10-minute life, caps and a filing rate limit, a re-check of the files, the
+  limits and the requester at approval (`daemon.rs:access_request_decide`), block removes pending requests,
+  and the app shows only a badge and one notice; it does not open the dialog by itself. Limits that remain:
+  approval fatigue; for a long list Touch ID shows only a count and the id, so the list in the app or CLI is
+  the only place to read it; a caller that evades agent detection is not affected by the fence, as everywhere
+  else; released values cannot be recalled; the agent can ask again within the rate limit.
 - **Lease and SSO state live in daemon RAM.** This is good for persistence (nothing on disk)
   but the daemon is a same-user process (`daemon.rs`, peer identity via `LOCAL_PEERTOKEN`).
 - **Ad-hoc signed, not notarized.** There is no code-signature check on callers. `install.sh`
@@ -340,6 +354,7 @@ What a doctor result does and does not prove:
   A lease scopes the access served through it; an agent-allowed bio secret can also be
   unlocked with a fresh Touch ID without a lease; open-tier access needs no lease. A folder YOLO gives
   the named agent covered keys, Only me included, without a Touch ID per use.
+  An agent can ask for a lease with an access request, but only a human approval with Touch ID creates one.
 - On the AWS-profile paths (`aws <PROFILE>`, `run --aws`), AWS keys are delivered through the
   loopback endpoint, and the known AWS env variables are removed from the child's env. Not
   for `run -e AWS_...=ref` or AWS variables elsewhere.
@@ -818,8 +833,11 @@ set and uses the same shared run authorization as env secrets. The selected AWS
 reference cannot also be mapped to env. Prepare releases only id/expiry, never
 credentials or an endpoint token. Prepare never decrypts, prompts or uses network.
 Registered SSO names are classified from the validated registration, independently
-of shared run authorization over the stored entry. Agents require registration
-`agent_allowed`, even with a valid stored-entry lease. Prepare captures the
+of shared run authorization over the stored entry. For a registration that is not
+`agent_allowed`, an agent needs a live per-key lease for the stored entry
+(`launch_authorizations`, at prepare and at redeem); a folder YOLO or the stored
+file policy does not open it, and the retired Open-tier registration stays refused
+for agents. Prepare captures the
 registration/session revision binding and whether Open/non-agent-allowed SsoUse
 is required. That flag counts as fresh for the original 120-second launch TTL.
 Encrypted files still have no public type discriminator: unregistered SSO candidates
@@ -1141,7 +1159,8 @@ The verb fence is the separate capability fence table below.
 
 `crates/core/src/fence.rs` holds one table, `AGENT_DENIED_VERBS`, of the verbs an
 agent caller may never perform: init, add (including `aws add` and `--sso`), rm,
-relaxing policy, relaxing config, `get` of a non-public secret, lease grant, human
+relaxing policy, relaxing config, `get` of a non-public secret, lease grant,
+listing, approving and denying access requests, human
 unlock, keys upgrade, helper pin, recover, key retirement, backup rotate/verify, the
 paper ceremony, `--no-redact`, daemon stop, SSO login/logout, portal add/remove/limit
 and SSO registration. Each row says whether the CLI, the daemon or both look it up,
@@ -1165,6 +1184,9 @@ and inline `is_agent()` refusal is now a lookup in this table.
   `whoami`, `aws show`, `ls`, `status`, `lease ls`, `lease revoke`, `audit`,
   `daemon status`, `sso status/ls`, `SsoForget` (local cache forget), and
   `doctor`.
+- **Not fenced, checked in the daemon**: `request` (file, status, cancel). The daemon lets only a
+  detected agent session with a kernel session identity file a request, and only the filing session read
+  or cancel it. A request gives no access; only a human approval does.
 - **Stricter than before.** Agents can no longer create secrets at all (`add`,
   `aws add`, `aws add --sso`), delete them (previously a Touch ID prompt), or run
   `init`. Daemon-side the fence now also covers `RetireKeys*`, `Recover*`,

@@ -80,7 +80,7 @@ Each secret has one access level. Set it with `--access` or in the app.
 | Public (not secret) | `public` | yes, and it is not redacted | no |
 | Agents | `agents` | yes | no |
 | Agents + Touch ID | `agents-touch` | yes, after you approve | each use, or a lease |
-| Only me + Touch ID | `me-touch` | no, except during approved folder YOLO | yes |
+| Only me + Touch ID | `me-touch` | no, except with temporary access you approved | yes |
 
 Public and Agents secrets have no Touch ID. Any program that runs as you can read them without
 Karambit. Use a Touch ID access level for important secrets.
@@ -88,6 +88,11 @@ Karambit. Use a Touch ID access level for important secrets.
 - **Temporary access (a lease).** Let an agent use a secret for a limited time. You can also limit
   the command and number of uses. A secret holds one lease per agent, up to 8. A new grant replaces
   only that agent's lease. See [lease commands and limits](docs/reference.md#leases-daemon).
+- **Access requests.** An agent can ask for temporary access with `karambit request`. You see the
+  secret names, their access levels, the requesting agent and the limits in the app or with
+  `karambit request approve ID`. You approve with one Touch ID. The access is for that agent session
+  only. The request expires after 10 minutes. The agent chooses when a request appears, so read the
+  list before you approve. See [access requests](docs/reference.md#access-requests).
 - **YOLO for a folder.** One Touch ID gives the chosen agent temporary access to non-public keys
   below a folder, including Only me keys. It also covers keys added or moved there later through
   Karambit. Stored access levels and output redaction stay unchanged. YOLO ends on expiry, End,
@@ -180,7 +185,8 @@ Keep these limits in mind:
   do not treat it as a security boundary.
 - **Agent detection can be bypassed.** Karambit uses process ancestry, names and environment markers.
   A caller it detects as an agent cannot reveal non-public secrets with `get`, add or remove secrets, relax a policy
-  or grant access. A caller that evades detection can look like a human. Use Touch ID for important secrets.
+  or grant access. It can ask for temporary access; only you can approve it, with Touch ID.
+  A caller that evades detection can look like a human. Use Touch ID for important secrets.
 - **No-prompt secrets are readable by programs that run as you.** Encryption at rest does not make
   the Public and Agents levels a barrier against those programs.
 - **Your account can change Karambit's files.** Config, trust pins and installed binaries are writable
