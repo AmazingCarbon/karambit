@@ -36,6 +36,21 @@ All notable changes to Karambit are listed here. The format follows
 - `rust-version = "1.95"` in the three `Cargo.toml` files. The code uses `try_update`, stable since Rust 1.95.
 - App: the secret list refreshes by itself every 2 seconds while the window is visible, so changes
   made from the CLI show without a restart. A failed read keeps the last list and retries with back-off.
+- A one-command installer, the release asset `karambit-install.sh`. It runs on macOS on Apple Silicon only,
+  needs no Rust, Xcode or Node, and installs to the same places as `install.sh`. It never uses `sudo`.
+  It checks the SHA-256 of the download against `SHA256SUMS` from the same release, and, when `gh` is
+  installed and signed in, the build provenance. It does not prove who made the release. Flags:
+  `--check`, `--cli-only`, `--version X`, `--require-provenance`.
+- `karambit update` and `karambit update --check` install the latest release, or print one line about it.
+  Both are human-only. `update` runs the installer that is built into the `karambit` binary. There is
+  no automatic update and no background check.
+- A release workflow (`.github/workflows/release.yml`). A `v*` tag push builds the files on a
+  GitHub-hosted runner, creates build provenance attestations and a draft release that the owner
+  publishes by hand. The binaries are ad-hoc signed and are not notarized. See `docs/releasing.md`.
+- `install.sh` and the release installer share one activation script, `scripts/activate.sh`, with the
+  same pin ordering. `./install.sh --dist DIR` writes the release files into `DIR` and installs nothing.
+- `scripts/test-install.sh` tests the installer, the packer and the activation script offline.
+  CI runs it.
 
 ### Fixed
 

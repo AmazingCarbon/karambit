@@ -15,6 +15,7 @@ mod explain;
 mod secure;
 mod source;
 mod status;
+mod update;
 
 #[derive(Subcommand)]
 enum AgentsCmd { Discover }
@@ -64,6 +65,7 @@ Setup & recovery:
   keys      Upgrade Secure Enclave keys (human-only)
   backup    Verify or rotate paper backups (human-only)
   recover   Recover using an offline backup identity (human-only)
+  update    Install the latest release, or check for one (human-only)
   doctor    Probe agent reachability with a synthetic canary
   audit     Show events or verify the audit chain
 
@@ -315,6 +317,9 @@ enum Cmd {
         #[arg(long, value_delimiter = ',')]
         accept_loss: Vec<String>,
     },
+    /// Install the latest release, or check for one (human-only).
+    #[command(long_about = "Install the latest Karambit release from GitHub (human-only). It checks the SHA-256 of the download, checks the build provenance with `gh` when gh is installed and signed in, and checks the signatures. Then the installed version asks for Touch ID to trust the new binaries before it replaces them. The update stops the daemon, which ends active temporary access.\nThere is no automatic update and no background check: only this command contacts GitHub.\n\nExamples:\n  karambit update --check\n  karambit update\n  karambit update --version 0.2.0")]
+    Update(update::UpdateArgs),
     /// Trust or stage Secure Enclave helper binaries.
     #[command(long_about = "Trust the currently installed SE helper binaries (after a rebuild/reinstall).")]
     Helper {
@@ -1222,6 +1227,7 @@ fn command_verb(cmd: &Cmd) -> Option<Verb> {
         Cmd::Yolo { cmd: YoloCmd::End { .. } | YoloCmd::List } => None,
         Cmd::Lease { cmd: LeaseCmd::List | LeaseCmd::Revoke { .. } } => None,
         Cmd::Recover { .. } => Some(Verb::Recover),
+        Cmd::Update(_) => Some(Verb::Update),
         Cmd::Helper { cmd: HelperCmd::Pin { .. } } => Some(Verb::HelperPin),
         Cmd::Keys { cmd: KeysCmd::Upgrade } => Some(Verb::KeysUpgrade),
         Cmd::Daemon { cmd: Some(DaemonCmd::Stop) } => Some(Verb::DaemonStop),
@@ -1653,6 +1659,7 @@ fn dispatch(cli: Cli, mut v: Karambit) -> Result<ExitCode> {
                 println!("{} secrets now work for agents while the screen is locked (Mac must be unlocked once after boot).", moved.len());
             }
         }
+        Cmd::Update(args) => return update::run(&args),
         Cmd::Helper { cmd: HelperCmd::Pin { stage_daemon, stage_helper } } => {
             for (p, h) in v.helper_pin_staged(stage_daemon, stage_helper)? {
                 println!("pinned {} ({}...)", p.display(), &h[..12]);
@@ -2221,6 +2228,8 @@ mod tests {
             (Verb::SsoPortalAdd, vec!["sso", "portal", "add", "w", "--start-url", "https://a.awsapps.com/start", "--region", "us-east-1"]),
             (Verb::SsoPortalRemove, vec!["sso", "portal", "rm", "w"]),
             (Verb::SsoPortalLimit, vec!["sso", "portal", "limit", "w", "none"]),
+            (Verb::Update, vec!["update"]),
+            (Verb::Update, vec!["update", "--check"]),
         ]
     }
 
@@ -2309,6 +2318,31 @@ mod tests {
     }
 
     #[test]
+    fn update_flags_parse_and_are_fenced() {
+        let args = |argv: &[&str]| match parse(argv).cmd {
+            Cmd::Update(a) => (a.check, a.version, a.require_provenance),
+            _ => panic!("not update"),
+        };
+        assert_eq!(args(&["update"]), (false, None, false));
+        assert_eq!(args(&["update", "--check"]), (true, None, false));
+        assert_eq!(args(&["update", "--version", "0.2.0"]), (false, Some("0.2.0".into()), false));
+        assert_eq!(args(&["update", "--version=0.2.0", "--require-provenance"]), (false, Some("0.2.0".into()), true));
+        for argv in [&["update"][..], &["update", "--check"], &["update", "--version", "0.2.0"], &["update", "--version=0.2.0", "--require-provenance"]] {
+            assert_eq!(command_verb(&parse(argv).cmd), Some(Verb::Update), "{argv:?}");
+        }
+        assert!(Cli::try_parse_from(["karambit", "update", "--cli-only"]).is_err());
+        let v = fence_vault("update", true);
+        let agent = Karambit { paths: v.paths.clone(), cfg: v.cfg.clone(), caller: v.caller.clone(), run_cmd: None };
+        let error = dispatch(parse(&["update", "--version", "0.2.0"]), agent).expect_err("agent was not refused");
+        assert_eq!(error.to_string(), karambit_core::fence::refusal("updating karambit", "synthetic"));
+        let caller = karambit_core::Caller { remote: true, ..Default::default() };
+        let remote = Karambit { paths: v.paths.clone(), cfg: v.cfg.clone(), caller, run_cmd: None };
+        let error = dispatch(parse(&["update", "--version", "0.2.0"]), remote).expect_err("ssh caller was not refused");
+        assert_eq!(error.to_string(), karambit_core::fence::remote_refusal("updating karambit"));
+        std::fs::remove_dir_all(&v.paths.root).unwrap();
+    }
+
+    #[test]
     fn aws_session_mint_flags_parse_and_reserve_the_subcommand_name() {
         match parse(&["aws", "add", "p", "--session-mint"]).cmd {
             Cmd::Aws { cmd: AwsCmd::Add { session_mint, .. } } => assert!(session_mint),
@@ -2388,7 +2422,7 @@ mod tests {
             assert_eq!(v.require_human(verb, Layer::Cli).map_err(|e| e.to_string()), Ok(()), "{args:?}");
             let conditional = matches!(verb, Verb::Get | Verb::PolicyRelax | Verb::ConfigRelax);
             let interactive = matches!(verb, Verb::Add | Verb::SourceAdd | Verb::SourceRetarget | Verb::Init | Verb::Recover | Verb::BackupVerify | Verb::BackupRotate);
-            if !conditional && !interactive && !matches!(verb, Verb::HelperPin | Verb::DaemonStop) {
+            if !conditional && !interactive && !matches!(verb, Verb::HelperPin | Verb::DaemonStop | Verb::Update) {
                 let human = Karambit { paths: v.paths.clone(), cfg: v.cfg.clone(), caller: v.caller.clone(), run_cmd: None };
                 if let Err(e) = dispatch(parse(&args), human) {
                     assert!(!e.to_string().contains("is human-only; refused because caller chain"), "{args:?}: {e:#}");

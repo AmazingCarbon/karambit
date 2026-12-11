@@ -231,7 +231,9 @@ Other limits, same source, all open in release 0.1.0:
   signs the CLI, the helper and the app with the hardened runtime (`codesign -s - -o runtime`,
   no `get-task-allow`): on macOS 26 a same-user `lldb` attach to the daemon was refused and
   `DYLD_INSERT_LIBRARIES` was ignored in an earlier test, not re-run for each build. Builds that are not installed through
-  `install.sh` (for example `cargo build`) are not hardened. This does not stop a same-user
+  `install.sh` (for example `cargo build`) are not hardened. Release builds are signed the same way
+  on a GitHub-hosted runner; see [Release installer and updater](#release-installer-and-updater).
+  This does not stop a same-user
   process from replacing the binaries or editing the pins (above), and it does not protect the
   key files (#6).
 
@@ -353,6 +355,121 @@ What a doctor result does and does not prove:
 - "Sandboxed", "custody", "broker" for ordinary `run`/`aws` runs. `run --jail` is an experimental spike and `call` covers fixed tools only.
 - "Same-user safe" or "tamper-proof". Not true at this commit (section 4).
 - A doctor result as a host-wide verdict (section 6).
+- "Signed releases", "verified downloads" or "notarized" without the limits in
+  [Release installer and updater](#release-installer-and-updater): the checksum is from the same
+  release, and provenance is checked only when `gh` is installed and signed in.
+
+## Release installer and updater
+
+The release installer (`scripts/karambit-install.sh`, the release file `karambit-install.sh`) and
+`karambit update` put a release build on the Mac. This section states what they trust and what
+they do not prove. The commands are in [reference](reference.md#install-and-update).
+
+### What the installer and the updater trust
+
+- **GitHub release hosting and TLS.** The installer script, `SHA256SUMS` and the tarball come from
+  GitHub over HTTPS (TLS 1.2 or later; redirects must be HTTPS). TLS uses the system trust store.
+- **A checksum from the same release.** `SHA256SUMS` is a file of the same release as the tarball.
+  It detects a damaged or incomplete download and nothing more. It does not show who made the release.
+- **Build provenance, only when `gh` is installed and signed in to github.com.** `gh attestation
+  verify` checks a Sigstore attestation that GitHub made. It ties the tarball to the release workflow
+  file of this repository, the tag `v<version>` and a GitHub-hosted runner. The installer checks the
+  tarball only. Without `gh`, or when `gh` is not signed in, the installer prints
+  `provenance: NOT verified` and goes on, unless you pass `--require-provenance`.
+- **An ad-hoc signature.** It carries no publisher identity. The installer checks only that the
+  seal is valid and that the hardened runtime flag is set.
+- **No notarization, no Gatekeeper check, no independent signing key.** `curl` sets no quarantine
+  attribute, so Gatekeeper does not look at these binaries. There is no Apple Developer ID and no
+  key outside GitHub (for example minisign) that signs a release.
+
+### The one-line command and `karambit update`
+
+The one-line command runs a script that it downloads over TLS. Nothing checks that script before
+it runs. A partly downloaded script does nothing: the file holds only function definitions and one
+last line that starts the program.
+
+`karambit update` runs the installer that is built into the installed binary. So it fetches only
+data (`SHA256SUMS` and the tarball) that the built-in code then checks. The code that checks the
+download comes from the installed, pinned binary, not from the network. The built-in installer
+still runs `activate.sh` from the tarball (see below).
+
+`update` is human-only at the CLI (`fence::Verb::Update`). It is not an authorization boundary by
+itself. The fence relies on agent detection (section 4). For an existing vault, the authoritative
+guard is the daemon-side `HelperPin` fence during pin staging.
+
+### What an attacker who controls the release can do
+
+This is someone who can replace the release files: the GitHub account, a token with write access to
+releases, or the hosting itself.
+
+- **No `gh` on your Mac.** The attacker replaces the tarball, `SHA256SUMS` and the script together.
+  The checksum matches. Their code runs as you at install or update. Your Touch ID then pins it.
+  Touch ID proves that a human approved. It does not prove that the binaries are good. The staging
+  step is in `activate.sh`, which comes from the tarball, so hostile files can also skip it. Code
+  that runs as you can edit the pin files anyway (section 4).
+- **`gh` installed and signed in.** Replaced files fail the provenance check, unless the attacker
+  can also run the release workflow of this repository on a `v<version>` tag. A person with push
+  access to tags can do that, and can also change the workflow file on that tag. The attestation
+  protects against file replacement after the build. It does not protect against a hostile or
+  compromised maintainer account.
+- **Rollback.** An older genuine release that is served as the latest is refused when it is older
+  than the installed version: there is no downgrade without `--version`. An older genuine tarball
+  that is renamed to a newer version is caught only by the provenance check, because the tag does
+  not match. So it is not caught without `gh`.
+- **A network attacker without a valid certificate.** Only TLS stops this attacker.
+
+### Why the helper pin still needs Touch ID
+
+The install ordering is unchanged (see [Required owner install ordering](#required-owner-install-ordering)).
+The installed, trusted pair stages the pins of the new pair. The daemon hashes the staged files
+itself. A human approves with Touch ID. Only then are the binaries replaced. An agent or SSH caller
+is refused, and then nothing is replaced. The installer has no command that writes a pin, skips the
+staging or bypasses a pin mismatch. The staged pins are a union: the old hashes stay until you run
+`karambit helper pin`.
+
+Limits:
+
+- On a Mac with no vault there is no pin yet. `karambit init` pins what was installed (trust on
+  first use).
+- The installer is a same-user program. It has no more power than a same-user process already has:
+  the binaries and the pin files are user-writable (section 4).
+- If no installed `karambit` exists but a vault does, staging is skipped, as `install.sh` did
+  before. The new binaries then do not match the pins. This behaviour is unchanged.
+
+### Test hook
+
+When `KARAMBIT_INSTALL_TEST_RELEASES` names a local directory, the installer reads the release
+files from that directory, not from GitHub. Every check still runs, and the installer prints a
+`TEST MODE` line. Only in this mode, `KARAMBIT_INSTALL_TEST_PLATFORM` replaces the platform
+detection. `karambit update` removes both variables from the environment before it starts the
+installer. A process that can set your environment, or run the installer with local files, can
+already run code as you. The hook adds nothing to that. There is no URL override.
+
+### Release workflow
+
+`.github/workflows/release.yml` makes the release files.
+
+- A push of a `v*` tag builds the files on a GitHub-hosted macOS arm64 runner with the same build and
+  signing code as `./install.sh` (`./install.sh --dist`). A manual run is a rehearsal: it keeps the
+  files as the workflow artifact `release-files`, with no attestation and no release.
+- It fails unless the tag equals `v` and the crate version (the three `Cargo.toml` versions and
+  `tauri.conf.json` must agree) and the tagged commit is on `main`.
+- Permissions are least per job. The `build` job has read access and no OIDC token. The job with
+  write access runs no repository code and does not check out the repository.
+- Every action is pinned by commit SHA. The workflow uses no caches and no secret except the default token.
+- It creates build provenance attestations for the three release files and a draft release. The
+  owner publishes the draft by hand.
+
+Residual risk: a person who can push a `v*` tag can make an attested release. The repository
+should restrict who can create `v*` tags. The check that the tag is on `main` guards against a
+mistake only. The attestation says that the workflow built the file. It does not say that the code
+is good.
+
+### Not exercised
+
+At this commit the release workflow has not run, and no release made by it exists. The installer is
+not exercised against a real release. The real download and the real `gh attestation verify` call
+were not run. `scripts/test-install.sh` tests the installer only with local files and a stand-in `gh`.
 
 ## Helper, launch-channel and binding implementation history
 
@@ -393,7 +510,8 @@ present, daemon pin absent), only audited helper-pin approval through the still-
 old helper may establish the serving daemon's own executable pin, no-replace and subject
 to retirement-history guards. Fresh uninitialized vault bootstrap may establish both
 pins no-replace with the same guards. Preserve helper/daemon/protocol pin pairs together
-in rollback artifacts. `install.sh` now performs the staging step. When an installed
+in rollback artifacts. The staging step now lives in `scripts/activate.sh`, which `install.sh`
+and the release installer both run. When an installed
 `karambit` and the vault `keys` directory exist, it runs the installed
 `karambit helper pin --stage-daemon … --stage-helper …` before it replaces the binaries,
 and it stops without replacing them if staging fails. It skips staging when the new
@@ -1151,8 +1269,8 @@ The verb fence is the separate capability fence table below.
 agent caller may never perform: init, add (including `aws add` and `--sso`), rm,
 relaxing policy, relaxing config, `get` of a non-public secret, lease grant, human
 unlock, keys upgrade, helper pin, recover, key retirement, backup rotate/verify, the
-paper ceremony, `--no-redact`, daemon stop, SSO login/logout, portal add/remove/limit
-and SSO registration. Each row says whether the CLI, the daemon or both look it up,
+paper ceremony, `--no-redact`, daemon stop, SSO login/logout, portal add/remove/limit,
+SSO registration and `update`. Each row says whether the CLI, the daemon or both look it up,
 and there is one refusal message (`fence::refusal`). Every earlier `deny_agent` call
 and inline `is_agent()` refusal is now a lookup in this table.
 
@@ -1164,6 +1282,8 @@ and inline `is_agent()` refusal is now a lookup in this table.
   dispatch because it is classified with delivery.
 - **CLI refuses early.** `command_verb` (also exhaustive) runs before any prompt, stdin
   read or daemon request; the library client entry points repeat the lookup.
+- **`update` is CLI-only.** No daemon request exists for it, because it runs the release installer
+  as a subprocess. `update --check` is fenced too.
 - **Conditional verbs.** `policy` and `config` stay reachable for agents because
   tightening reduces authority; only relaxation is the `PolicyRelax`/`ConfigRelax`
   lookup, in the operation. `get`/`copy`/`unlock` at the daemon remain governed by
