@@ -34,13 +34,26 @@ for what this protects and what it does not.
 
 ## Install
 
-You need git, Rust, the Xcode command line tools (Swift) and Node. `npm ci` needs network access.
-Run `install.sh` from a plain terminal, not from an agent session.
+Run this in a plain terminal, not in an agent session:
 
 ```sh
-git clone https://github.com/AmazingCarbon/karambit && cd karambit
-./install.sh             # installs the CLI in ~/.local/bin and the app in ~/Applications
-karambit init --paper    # makes a paper backup key
+curl -fsSL https://karambit.carbonx1.in/install.sh | sh
+```
+
+The command downloads the latest release, checks it and installs it. The CLI and the helper go in
+`~/.local/bin`. The app goes in `~/Applications`. You need a Mac with Apple Silicon and macOS 13
+or later. On an Intel Mac, [build from source](#build-from-source). You do not need Rust, Xcode or
+Node. The installer never uses `sudo` and never edits your shell files. If `~/.local/bin` is not on
+your `PATH`, it prints the line to add. It always checks the SHA-256 of the download. It also checks
+the build provenance when `gh` is signed in, and it checks the tarball paths and the code
+signatures. The binaries have an ad hoc signature. They are not notarized. See the
+[release installer and updater](docs/threat-model.md#release-installer-and-updater) in the threat
+model for what these checks prove.
+
+On a first install, run this next:
+
+```sh
+karambit init --paper    # makes the vault and a paper backup key
 ```
 
 Write the backup key on paper and keep it somewhere safe. Karambit shows it once and asks you to
@@ -48,11 +61,84 @@ type it again to confirm. `karambit recover` uses this key if you lose access to
 Run `karambit backup verify` now and then to check it against your secrets.
 See [backup and recovery limits](docs/reference.md#limits-full-list) before you need them.
 
-To upgrade, pull and run `./install.sh` again. If the binaries change, the installed version asks
-for Touch ID to trust the new ones before it replaces them. The upgrade stops the daemon, which
-ends active temporary access, including YOLO.
+**Update.** Run these commands from a plain terminal. Both are human-only: an agent or an SSH
+caller is refused.
 
-Builds are ad-hoc signed on your computer. They are not notarized yet.
+```sh
+karambit update --check    # prints one line: the installed version and the latest release
+karambit update            # installs the latest release
+```
+
+Running the install command again also updates. There is no automatic update. If the binaries
+changed, the installed version asks for Touch ID to trust the new ones before it replaces them.
+The update stops the daemon, which ends active temporary access, including YOLO. Afterwards, run
+`karambit helper pin` to remove the old binaries from the trusted list.
+
+**Uninstall.** Run this from a plain terminal:
+
+```sh
+curl -fsSL https://karambit.carbonx1.in/install.sh | sh -s -- --uninstall
+```
+
+It removes the CLI, the helper and the app. It keeps your vault and all other data, and prints
+where that data is. It first proves that each file is a Karambit file, and it stops the daemon.
+It refuses to run while the app is open. It never uses `sudo`.
+
+If you built Karambit from source and you want to use the vault again, do not uninstall. No release
+has the same bytes as your build. When a vault exists, the uninstall also prints the version that it
+removed. The vault trusts that build, and a different build cannot open it. To use the vault later,
+install that same version (`curl -fsSL https://karambit.carbonx1.in/install.sh | sh -s -- --version X`),
+then run `karambit update`. If you install a different build onto a vault with no installed
+`karambit`, the installer warns you and prints the same fix.
+
+**Strict command.** This command does not use the project site. It downloads the installer
+straight from GitHub. Use it when you want only GitHub between you and the script:
+
+```sh
+curl --proto '=https' --tlsv1.2 -fsSL https://github.com/AmazingCarbon/karambit/releases/latest/download/karambit-install.sh | sh
+```
+
+**Flags.** Put a flag after `sh -s --`, for example `... | sh -s -- --cli-only`.
+
+- `--check`: print the installed version and the latest release. Write nothing.
+- `--cli-only`: install the CLI and the helper, not the app. It refuses to run when the app is
+  installed: the app would stay on the old build.
+- `--version X`: install release `X`, also when it is older than the installed version.
+- `--require-provenance`: stop when the build provenance cannot be verified with `gh`.
+- `--update`: update what is installed. `karambit update` uses it.
+- `--uninstall`: remove Karambit, as above. You cannot combine it with another flag.
+
+See [Install and update](docs/reference.md#install-and-update) for details. `curl` sets no
+quarantine attribute, so macOS does not check these binaries with Gatekeeper. A browser download of
+the app is quarantined, and macOS blocks it because it is not notarized. Use the installer.
+
+### Build from source
+
+You need git, Rust 1.95 or later, the Xcode command line tools (Swift) and, for the desktop app
+only, Node. `npm ci` needs network access. Run `install.sh` from a plain terminal, not from an agent
+session. Use this path on an Intel Mac.
+
+```sh
+git clone https://github.com/AmazingCarbon/karambit && cd karambit
+./install.sh --check     # checks the tools; builds and writes nothing
+./install.sh             # installs the CLI in ~/.local/bin and the app in ~/Applications
+```
+
+Then run `karambit init --paper`. `install.sh` checks the tools before it builds anything. It lists
+every problem with the command that fixes it, and it exits without a change when one is missing.
+It reads the minimum Rust version from the `rust-version` field in the `Cargo.toml` files.
+
+To install the CLI and the helper without the app, run `./install.sh --cli-only`. It needs no Node.
+It does not build or update the app. So it refuses to run when `~/Applications/Karambit.app` exists:
+the installed app would stay on the old build while the CLI, the daemon and the helper change.
+Run `./install.sh` instead, or remove the app first. The release installer follows the same rule.
+
+To upgrade a source install, pull and run `./install.sh` again. The Touch ID, daemon and
+`karambit helper pin` steps are the same as in Update above. A source install and a release install
+can update each other.
+
+Binaries from both paths are ad hoc signed: a source build on your computer, a release build on a
+GitHub-hosted runner. They are not notarized.
 
 ## Quick start
 
@@ -223,7 +309,8 @@ for credentials that can outlive a Karambit grant.
   Which management actions work depends on that engine's API and your permissions. Backend
   groundwork exists, but no built-in external-engine connectors ship yet. Writing and rotating
   secrets in an external engine is planned, not implemented.
-- **Easier installation, if there is enough interest.** Signed and notarized macOS releases, plus Homebrew.
+- **Easier installation, if there is enough interest.** A one-command installer and `karambit update`
+  exist. Developer ID signing, notarization and Homebrew are the open part.
 
 Security fixes, local hardening and external-engine connectors belong in OSS. These are plans, not release dates.
 

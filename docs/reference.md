@@ -50,6 +50,10 @@ karambit config audit-full-argv true            # record launch argv unmasked (h
 karambit backup verify                          # retype paper key; opens every backup copy, reports "N of M"
 karambit backup rotate                          # new paper key, re-encrypt all backup copies (re-run to finish if interrupted)
 karambit recover [--accept-loss NAME[,NAME]]    # new SE keys, restore from typed paper key
+karambit update --check                         # human-only: installed version and latest release, one line
+karambit update                                 # human-only: install the latest release; Touch ID to trust the new binaries
+karambit update --version X.Y.Z                 # install one release, also an older one
+karambit update --require-provenance            # stop when the build provenance cannot be verified with gh
 karambit doctor --agent-env [--json]            # what can THIS environment reach? synthetic canary only
 ```
 
@@ -204,7 +208,8 @@ karambit daemon status ; karambit daemon stop      # stop = every lease ends
   fewer or use a narrower pattern"), never cut off. Human unlock of Bio secrets is refused the same way.
 - AWS profiles are served to `aws`/SDKs over a per-run loopback endpoint (ECS credentials format,
   random bearer token, closed on exit). No AWS keys in the child's environment.
-- The SE helper binary is pinned by SHA-256; after a reinstall run `karambit helper pin` (install.sh does it).
+- The SE helper binary is pinned by SHA-256; after a reinstall run `karambit helper pin`. The installer
+  only stages the new pins before it replaces the binaries; the old hashes stay until you run it.
 
 
 ### A whole AWS portal
@@ -372,8 +377,159 @@ YOLO does not apply to `aws/` or `sources/`.
   The app uses the words “temporary access”, not “lease”.
 
 The helper has a separate typed YOLO approval template. Upgrading requires the usual human-approved
-helper and daemon re-pin before binary replacement (`install.sh` stages those pins). Do not bypass a
-pin mismatch: the old helper cannot render the new approval.
+helper and daemon re-pin before binary replacement (`scripts/activate.sh` stages those pins; both
+installers run it). Do not bypass a pin mismatch: the old helper cannot render the new approval.
+
+## Install and update
+
+```sh
+curl -fsSL https://karambit.carbonx1.in/install.sh | sh
+```
+
+The project site answers this address with a redirect to the installer script in the latest GitHub
+release. The site holds no copy of the script. This command downloads the script from GitHub in the
+same way as the strict command, which uses no site:
+
+```sh
+curl --proto '=https' --tlsv1.2 -fsSL https://github.com/AmazingCarbon/karambit/releases/latest/download/karambit-install.sh | sh
+```
+
+The installer works on macOS 13.0 or later on Apple Silicon (arm64) only. On other systems it stops
+with a message; an Intel Mac must build from source. It needs no Rust, Xcode or Node. It never uses
+`sudo` and never edits shell files. It asks no question, so it runs with the script on stdin.
+Running it again is an update. Flags go after `sh -s --`, for example `... | sh -s -- --check`.
+
+| Flag | Effect |
+|---|---|
+| `--check` | Print one line: the installed version and the latest release. Write nothing. |
+| `--cli-only` | Install the CLI and the helper only. Refused when the app is installed, like `./install.sh --cli-only`. |
+| `--version X` | Install release X (a leading `v` is accepted), also when it is older than the installed version. |
+| `--require-provenance` | Stop when the build provenance cannot be verified with `gh`. |
+| `--update` | Used by `karambit update`: update what is installed. It needs an installed `karambit`. When the app is not installed, it is not added. |
+| `--uninstall` | Remove the CLI, the helper and the app. Keep the vault and all other data. It cannot be combined with another flag. See [Uninstall](#uninstall). |
+| `-h`, `--help` | Print the usage. |
+
+It installs to the same places as `./install.sh`. Two environment variables change them:
+`KARAMBIT_BIN_DIR` (the CLI and the helper; default `~/.local/bin`) and `KARAMBIT_APP_DIR` (the app;
+default `~/Applications`). The vault and the keys are in `~/.local/share/karambit`. The installer
+never changes that folder.
+
+A release has three files:
+
+- `karambit-<version>-macos-arm64.tar.gz`: the CLI, the helper, the app, `activate.sh` and the
+  license files. There is one tarball; `--cli-only` uses the same one.
+- `SHA256SUMS`: the SHA-256 of the tarball and of the installer.
+- `karambit-install.sh`: the installer.
+
+The installer does these steps in order. It stops at the first one that fails:
+
+1. Check the machine: not root, macOS, Apple Silicon (a shell under Rosetta is accepted) and macOS
+   13.0 or later. This is done before any network use.
+2. Read `SHA256SUMS` of the release.
+3. Download the tarball over HTTPS (TLS 1.2 or later; redirects must be HTTPS too).
+4. Check the SHA-256 of the tarball. A mismatch stops the install.
+5. When `gh` is installed and signed in to github.com, run `gh attestation verify`. It checks the
+   repository, the release workflow file, the tag `v<version>` and a GitHub-hosted runner. The
+   installer prints `provenance  verified ...` or `provenance  NOT verified ...`. A check that
+   fails stops the install; no flag skips a failed check.
+6. Check the tarball entries before it extracts them: only regular files and directories under the
+   one top directory, no absolute name, no `..`, no symlink and no hard link.
+7. Extract, then check the code signatures: a valid ad-hoc signature, the hardened runtime flag, and
+   the helper inside the app is byte-equal to the helper.
+8. Run `activate.sh` from the tarball.
+
+The output has four numbered steps (find the release, download, verify, install), with one line
+each for the checksum, the provenance, the contents and the signatures. After the files are in
+place, `activate.sh` runs `karambit status`, then prints the version, the paths, which checks were
+done and the next command. When `~/.local/bin` (or `KARAMBIT_BIN_DIR`) is not on your `PATH`, it
+prints the line to add for zsh, bash or fish. It does not edit shell files. An error prints the
+cause, a `fix:` line and, when it is true, `Nothing was installed.`. Color is used only on a
+terminal, and not when `NO_COLOR` is set to a value.
+
+`--check` prints one line, for example `karambit: X.Y.Z is installed; the latest release is X.Y.Z`
+(with the numbers of your install and of the release). It writes nothing.
+
+Without `--version`, the installer does not install a release that is older than the installed
+version. It does nothing when the latest release is already installed and complete. The compare is
+numeric on major.minor.patch. A version with a suffix, such as `-rc1`, is older than the same
+numbers without a suffix.
+
+On a first install, the next command is `karambit init --paper`.
+
+### Update
+
+```sh
+karambit update --check                  # print one line: the installed version and the latest release
+karambit update                          # install the latest release
+karambit update --version X.Y.Z          # install one release, also an older one
+karambit update --require-provenance     # stop when the provenance cannot be verified
+```
+
+`karambit update` runs the installer for an installed Karambit. It has no `--cli-only`. It is
+human-only: an agent caller is refused, and so is an SSH caller unless `allow-ssh-human` is on.
+`update --check` is refused in the same way. The installer script is built into the `karambit`
+binary, and `update` runs that copy with `/bin/sh`. So `update` downloads only `SHA256SUMS` and the
+tarball, and the code that checks them comes from the installed binary, not from the network. When
+the app is not installed, `update` does not add it. There is no automatic update and no background
+check. No other command contacts the network for updates.
+
+Activation (`scripts/activate.sh`) is one script. `./install.sh` and the release installer both run
+it. When an installed `karambit` and the vault `keys` directory exist, the installed (trusted)
+`karambit` stages the pins of the new binaries with `karambit helper pin --stage-daemon ...
+--stage-helper ...`. This asks for Touch ID, is human-only, and the daemon hashes the files itself.
+Only when staging succeeds are the binaries replaced; if it fails, nothing is replaced. Identical
+binaries need no staging. Then activation stops the daemon, which ends active temporary access,
+including YOLO. The staged pins are the old and the new hashes together: the old binaries stay
+trusted until you run `karambit helper pin` (Touch ID), and activation prints that as the next step.
+On a Mac with no vault it prints `Next: karambit init --paper`.
+
+With a vault and no installed `karambit` (for example after `--uninstall`), there is no trusted pair
+to stage the pins. Activation then trusts only the new `karambit status`: it prints
+`Next: nothing. Karambit is ready` when `status` finishes. When `status` refuses the new build, it
+prints a warning, `--version X` for the install of the version you had before, and `karambit update`.
+Do not run `karambit helper pin` in that state. It needs an installed build that the vault trusts.
+
+### Uninstall
+
+```sh
+curl -fsSL https://karambit.carbonx1.in/install.sh | sh -s -- --uninstall
+```
+
+`--uninstall` removes three paths: `karambit` and `karambit-se-helper` in the bin folder, and
+`Karambit.app` in the app folder. It removes no folder. It never uses `sudo`. Use the same
+`KARAMBIT_BIN_DIR` and `KARAMBIT_APP_DIR` as for the install, if you set them. It needs no network.
+It does these steps in order:
+
+1. Prove each item that exists, before it changes anything. A program must be a regular file (not a
+   symbolic link) that you own, with a valid signature, the hardened runtime and a Karambit code
+   signing identifier. The CLI must also print `karambit <version>` for `--version`; it is run only
+   after the other proofs pass. The app must be a directory that you own, with the bundle identifier
+   `dev.local.karambit` and a regular `karambit-gui` file. If one proof fails, the uninstall removes
+   nothing, names each failed file and prints the `rm` command to use by hand if you are sure.
+   When the app is open, it stops and asks you to quit it.
+2. Stop the daemon (`karambit daemon stop`), which ends active temporary access. This is human-only,
+   so run the uninstall from a plain terminal, not from an agent or an SSH session. If the daemon
+   does not stop, nothing is removed.
+3. Remove the app, then the helper, then the CLI. A path that became a symbolic link after the proof
+   is not removed.
+
+The uninstall keeps all user data, and it prints which of these exist: the vault folder
+`~/.local/share/karambit` (vault, keys, pins, configuration and audit log, or the folder that
+`KARAMBIT_DIR` names) and the app data in `~/Library/Application Support`, `~/Library/WebKit` and
+`~/Library/Caches` under `dev.local.karambit`. Remove them by hand, only when you no longer need
+the secrets. When Karambit is not installed, it says so and changes nothing.
+
+If you built Karambit from source and you want to use the vault again, do not uninstall. No release
+has the same bytes as your build, so no release can match the pins. When the keys folder of the
+vault exists, the uninstall also prints the version that it removed and
+the command to install that version again (`... | sh -s -- --version X`), then `karambit update`. The
+vault trusts the removed build. A different build cannot open the vault until an installed, trusted
+build approves it. A release of one version is always the same bytes, so installing that version
+again matches the pins. `karambit update` then stages the pins of the newer build (Touch ID).
+
+`./install.sh --dist DIR` builds and signs as usual, writes the release files into `DIR` and
+installs nothing. The release workflow uses it; see [releasing.md](releasing.md). What the checks do
+and do not prove is in the [threat model](threat-model.md#release-installer-and-updater).
 
 ## Limits (full list)
 
@@ -500,7 +656,10 @@ Secrecy is not safety, and nothing here is a defence against code running as you
 - **GUI** is treated as the human caller. Gates are per operation, not blanket: copy follows the `get`
   rules (a bio secret with an active "Only me" self-lease is copied with no new Touch ID), creating a
   new secret needs none, deleting open-tier secrets needs none. See [docs/threat-model.md](threat-model.md).
-- Binaries are ad-hoc signed. Build locally; nothing is notarized.
+- Binaries are ad-hoc signed: source builds on your Mac, release builds on a GitHub-hosted runner.
+  Nothing is notarized. The release installer checks a SHA-256 from the same release and, only when
+  `gh` is installed and signed in, the build provenance. There is no independent signing key. See
+  the [release installer and updater](threat-model.md#release-installer-and-updater).
 
 
 ## Tests

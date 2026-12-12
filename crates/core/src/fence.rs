@@ -73,18 +73,20 @@ pub enum Verb {
     SourceRetarget,
     SourceList,
     ProfileTrust,
+    /// `update`: install a release with the release installer (also `update --check`).
+    Update,
     Kill,
     Revive,
 }
 
 impl Verb {
     /// Every verb, for table-driven tests. `Revive` must stay the last variant.
-    pub const ALL: [Verb; 33] = [
+    pub const ALL: [Verb; 34] = [
         Verb::Init, Verb::Add, Verb::Rm, Verb::Rename, Verb::PolicyRelax, Verb::ConfigRelax, Verb::Get, Verb::LeaseGrant,
         Verb::HumanUnlock, Verb::KeysUpgrade, Verb::HelperPin, Verb::Recover, Verb::RetireKeys, Verb::BackupRotate,
         Verb::BackupVerify, Verb::PaperBackup, Verb::NoRedact, Verb::DaemonStop, Verb::SsoLogin, Verb::SsoLogout,
         Verb::SsoPortalAdd, Verb::SsoPortalRemove, Verb::SsoPortalLimit, Verb::SsoRegister, Verb::SsoDiscover, Verb::SsoImport,
-        Verb::SourceAdd, Verb::SourceRemove, Verb::SourceRetarget, Verb::SourceList, Verb::ProfileTrust, Verb::Kill, Verb::Revive,
+        Verb::SourceAdd, Verb::SourceRemove, Verb::SourceRetarget, Verb::SourceList, Verb::ProfileTrust, Verb::Update, Verb::Kill, Verb::Revive,
     ];
 }
 
@@ -150,6 +152,8 @@ pub const AGENT_DENIED_VERBS: &[Row] = &[
     row(Verb::SsoDiscover, "discovering SSO roles", false, true),
     row(Verb::SsoImport, "importing SSO roles", true, true),
     row(Verb::SsoRegister, "registering SSO profiles", false, true),
+    // Local to the CLI: it runs the release installer as a subprocess; no daemon request exists.
+    row(Verb::Update, "updating karambit", true, false),
 ];
 
 /// The fenced verb a daemon request performs, or None when the request is not
