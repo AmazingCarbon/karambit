@@ -19,6 +19,10 @@ cargo test --workspace --exclude karambit-gui
 
 Tests run the same in a plain terminal, in CI and inside an AI agent session: `.cargo/config.toml` gives every test process a synthetic agent marker, and tests that need a human caller clear the agent lists in their own config. CI runs the Rust tests only on a manual run ("Run workflow"); pull requests and pushes to `main` get the secret scan, the helper and workspace build, clippy and the app's `npm test`.
 
+`scripts/test-install.sh` tests the release installer, the packer and the activation script offline,
+with stub binaries and a scratch home. Run it with `bash scripts/test-install.sh`. It needs the Xcode
+command line tools and no network. Maintainers: see [docs/releasing.md](docs/releasing.md) for how to cut a release.
+
 ## Ground rules
 
 - Never put real secrets in tests, fixtures, issues, logs or pull requests. Use synthetic values only,

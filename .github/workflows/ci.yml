@@ -63,6 +63,10 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      # Offline: stub binaries, a scratch HOME, no network (scripts/test-install.sh).
+      - name: Installer tests
+        run: bash scripts/test-install.sh
+
       # The GUI crate has no Rust tests and is built above. Tests that need a real
       # Secure Enclave or Touch ID are not part of the default run.
       # Manual runs only: several process/signal tests are timing-sensitive on shared

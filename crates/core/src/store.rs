@@ -321,6 +321,7 @@ impl Paths {
         validate_name(name)?;
         Ok(self.secrets().join(format!("{name}.json")))
     }
+    /// The installer scripts mirror this check.
     pub fn initialized(&self) -> bool {
         self.keys().join("bio.key").exists() && self.keys().join("open.key").exists()
     }
