@@ -1,12 +1,19 @@
 name: Release
 
-# A tag push (v*) builds the release files on a macOS arm64 runner, attests them
-# (build provenance) and makes a DRAFT GitHub release. The owner publishes the draft by hand.
-# A manual run (workflow_dispatch) is a rehearsal: it builds and checks the files and keeps
-# them as a workflow artifact. It makes no attestation and no release.
+# A tag push (v*) builds the release files on a macOS arm64 runner, runs a real install of
+# them on a second runner (smoke test), attests them (build provenance) and makes a DRAFT
+# GitHub release. The owner publishes the draft by hand.
+# A manual run (workflow_dispatch) is a rehearsal: it builds, checks and smoke-tests the files
+# and keeps them as a workflow artifact. It makes no attestation and no release.
+# A pull request that changes the installer or the release files (paths below) is the same
+# rehearsal, so an installer change is tried before it merges. A pull request never attests
+# and never makes a release: the release job runs for a tag push only.
 # Rules for this file:
 # - Top level permissions are empty. Each job states its own least permissions.
 # - The job that runs repository code has read access only and no OIDC token.
+# - The smoke job has no permissions at all and no checkout: it runs only the packed files.
+#   It installs for real into the home folder of the runner, so it runs on GitHub-hosted
+#   (throwaway) runners only and refuses a self-hosted runner.
 # - The job with write access runs no repository code. It does not check out the repository.
 # - No expression syntax in run: scripts. Context values go through env: and are quoted in the shell.
 # - No caches. A release build must not read a cache that another run wrote.
@@ -17,13 +24,20 @@ name: Release
 on:
   push:
     tags: ['v*']
+  pull_request:
+    paths:
+      - 'scripts/**'
+      - 'install.sh'
+      - '.github/workflows/release.yml'
   workflow_dispatch:
 
 permissions: {}
 
+# A new push to a pull request cancels the older rehearsal of the same pull request (its ref is
+# refs/pull/N/merge). A tag release and a manual run are never cancelled.
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -136,12 +150,201 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # A real install of the packed files. A runner is a throwaway machine, so here the installer
+  # may replace an installation (on a developer's Mac it must not, and scripts/test-install.sh
+  # uses stub binaries and a scratch home for that reason).
+  # The installer reads the release from a local directory (its test mode) and installs into
+  # the home folder of the runner at the default paths. The script text is fed on stdin of sh,
+  # as `curl ... | sh` does. This job has no permissions and no checkout. It uses the artifact
+  # that the release job will publish.
+  # Not proven here: the download from GitHub (curl, TLS, the latest/download redirect) and the
+  # build provenance (the attestation is made after this job, and the PATH of the installer
+  # has no gh). `karambit init`, an update over a vault and Touch ID need a person and are not run.
+  smoke:
+    name: installer smoke test (macOS arm64)
+    needs: build
+    runs-on: macos-latest
+    timeout-minutes: 20
+    permissions: {}
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - name: Host facts
+        run: |
+          sw_vers
+          uname -m
+          if [ "$(uname -m)" != "arm64" ]; then
+            echo "smoke: this test needs an arm64 runner, got $(uname -m)" >&2
+            exit 1
+          fi
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files
+          path: ${{ runner.temp }}/smoke/dist
+
+      # The files are laid out as the installer reads them from GitHub:
+      #   rel/latest/download/SHA256SUMS
+      #   rel/download/v<version>/{SHA256SUMS,karambit-<version>-macos-arm64.tar.gz}
+      # lib.sh holds what the later steps share. It is sourced, not run.
+      - name: Lay out a local release
+        env:
+          RUNNER_ENV: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          die() { echo "smoke: $*" >&2; exit 1; }
+          [ "$RUNNER_ENV" = "github-hosted" ] || die "this test installs for real, so it runs on a GitHub-hosted runner only (this runner is '$RUNNER_ENV')"
+          case "$VERSION" in
+            ''|[!0-9]*|*[!0-9A-Za-z.-]*) die "the version is not valid: '$VERSION'" ;;
+          esac
+          for p in "$HOME/.local/bin/karambit" "$HOME/.local/bin/karambit-se-helper" "$HOME/Applications/Karambit.app" "$HOME/.local/share/karambit"; do
+            if [ -e "$p" ] || [ -L "$p" ]; then die "this runner is not clean: $p exists already"; fi
+          done
+
+          SMOKE="$RUNNER_TEMP/smoke"
+          cd "$SMOKE/dist"
+          ls -l
+          EXPECTED="$(printf '%s\n' "karambit-$VERSION-macos-arm64.tar.gz" karambit-install.sh SHA256SUMS | LC_ALL=C sort)"
+          FOUND="$(find . -mindepth 1 -maxdepth 1 | sed 's|^\./||' | LC_ALL=C sort)"
+          [ "$FOUND" = "$EXPECTED" ] || die "the downloaded artifact must hold exactly these files: $EXPECTED"
+          shasum -a 256 -c SHA256SUMS || die "the downloaded files do not match SHA256SUMS"
+
+          mkdir -p "$SMOKE/rel/latest/download" "$SMOKE/rel/download/v$VERSION"
+          cp SHA256SUMS "$SMOKE/rel/latest/download/"
+          cp SHA256SUMS "$SMOKE/rel/download/v$VERSION/"
+          cp "karambit-$VERSION-macos-arm64.tar.gz" "$SMOKE/rel/download/v$VERSION/"
+
+          cat > "$SMOKE/lib.sh" <<'LIB_EOF'
+          # Shared by the smoke steps. Needs VERSION and RUNNER_TEMP in the environment.
+          SMOKE="$RUNNER_TEMP/smoke"
+          BIN_DIR="$HOME/.local/bin"
+          APP_DIR="$HOME/Applications"
+          DATA_DIR="$HOME/.local/share/karambit"
+          die() { echo "smoke: $*" >&2; exit 1; }
+
+          # run_installer ARG...: run the packed installer as a user does ("curl ... | sh"). The
+          # script text is the stdin of sh. KARAMBIT_INSTALL_TEST_RELEASES is the only change:
+          # the release files come from the local directory. env -i and a PATH without gh keep
+          # the run the same on every runner (no agent marker, no gh, so provenance is skipped).
+          # The output goes to the log and to $SMOKE/last.out. The exit code is in INST_RC.
+          run_installer() {
+            echo "+ karambit-install.sh $*"
+            INST_RC=0
+            cat "$SMOKE/dist/karambit-install.sh" |
+              /usr/bin/env -i HOME="$HOME" PATH=/usr/bin:/bin \
+                KARAMBIT_INSTALL_TEST_RELEASES="$SMOKE/rel" /bin/sh -s -- "$@" > "$SMOKE/last.out" 2>&1 || INST_RC=$?
+            cat "$SMOKE/last.out"
+            echo "(exit code $INST_RC)"
+          }
+
+          # out_has TEXT: the last installer output holds this line part.
+          out_has() { grep -Fq -- "$1" "$SMOKE/last.out"; }
+
+          # check_installed: the three items, their signatures, and the CLI.
+          check_installed() {
+            for f in "$BIN_DIR/karambit" "$BIN_DIR/karambit-se-helper"; do
+              if [ ! -f "$f" ] || [ ! -x "$f" ]; then die "missing or not executable: $f"; fi
+              codesign --verify --strict "$f" || die "codesign --verify --strict failed for $f"
+            done
+            if [ ! -d "$APP_DIR/Karambit.app" ]; then die "missing: $APP_DIR/Karambit.app"; fi
+            codesign --verify --deep --strict "$APP_DIR/Karambit.app" || die "codesign --verify --deep --strict failed for $APP_DIR/Karambit.app"
+            GOT="$("$BIN_DIR/karambit" --version)" || die "karambit --version failed"
+            [ "$GOT" = "karambit $VERSION" ] || die "karambit --version printed '$GOT', not 'karambit $VERSION'"
+            "$BIN_DIR/karambit" --help > /dev/null || die "karambit --help did not exit 0"
+            echo "ok: installed files, signatures, version $VERSION, --help"
+          }
+
+          # fingerprint: SHA-256 of every installed file (CLI, helper, app).
+          fingerprint() {
+            find "$BIN_DIR/karambit" "$BIN_DIR/karambit-se-helper" "$APP_DIR/Karambit.app" -type f -print0 |
+              LC_ALL=C sort -z | xargs -0 shasum -a 256
+          }
+          LIB_EOF
+
+      # a. A real install. The installer verifies the checksum, the tarball entries and the
+      # signatures, then activate.sh puts the files in place. A fresh runner has no vault, so
+      # activation needs no Touch ID (no keys folder: no pin staging).
+      - name: Install (script on stdin of sh)
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          . "$RUNNER_TEMP/smoke/lib.sh"
+          run_installer
+          [ "$INST_RC" = 0 ] || die "the installer failed (exit $INST_RC)"
+          out_has "Karambit $VERSION is installed." || die "the installer did not say 'Karambit $VERSION is installed.'"
+          out_has "checksum    ok" || die "the installer did not report a checked SHA-256"
+          out_has "signatures  ok" || die "the installer did not report checked signatures"
+
+      # b. What the install left behind.
+      - name: Check the installed files
+        run: |
+          set -euo pipefail
+          . "$RUNNER_TEMP/smoke/lib.sh"
+          check_installed
+
+      # c. The same release again: no work, no change.
+      - name: Install again (same version, nothing to do)
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          . "$RUNNER_TEMP/smoke/lib.sh"
+          fingerprint > "$SMOKE/before.txt"
+          run_installer --check
+          [ "$INST_RC" = 0 ] || die "--check failed (exit $INST_RC)"
+          out_has "karambit: $VERSION is installed; it is the latest release" || die "--check did not say that $VERSION is the latest release"
+          run_installer
+          [ "$INST_RC" = 0 ] || die "the second run failed (exit $INST_RC)"
+          out_has "Nothing to do" || die "the second run did not say 'Nothing to do'"
+          fingerprint > "$SMOKE/after.txt"
+          cmp "$SMOKE/before.txt" "$SMOKE/after.txt" || die "the second run changed installed files"
+
+      # d. The uninstall removes the three items and keeps everything else. It runs
+      # 'karambit daemon stop' first. That command is human-only: it refuses an agent or an
+      # SSH caller. The product check is not weakened here. A GitHub runner has no agent marker
+      # and no sshd above the job, so it must count as a plain terminal. If it does not, this
+      # step fails with the refusal in the log, and nothing is removed.
+      - name: Uninstall (keeps data)
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          . "$RUNNER_TEMP/smoke/lib.sh"
+          mkdir -p "$DATA_DIR"
+          echo "smoke marker" > "$DATA_DIR/smoke-marker"
+          run_installer --uninstall
+          if [ "$INST_RC" != 0 ]; then
+            if out_has "human-only"; then
+              die "the uninstall was refused: 'karambit daemon stop' treats this runner as an agent or an SSH session. See the log above. The product check was left as it is."
+            fi
+            die "the uninstall failed (exit $INST_RC)"
+          fi
+          out_has "Karambit is removed." || die "the uninstall did not say 'Karambit is removed.'"
+          for p in "$BIN_DIR/karambit" "$BIN_DIR/karambit-se-helper" "$APP_DIR/Karambit.app"; do
+            if [ -e "$p" ] || [ -L "$p" ]; then die "the uninstall left $p"; fi
+          done
+          [ -d "$BIN_DIR" ] || die "the uninstall removed the folder $BIN_DIR"
+          [ -d "$APP_DIR" ] || die "the uninstall removed the folder $APP_DIR"
+          [ -f "$DATA_DIR/smoke-marker" ] || die "the uninstall removed the data file $DATA_DIR/smoke-marker"
+          [ "$(cat "$DATA_DIR/smoke-marker")" = "smoke marker" ] || die "the uninstall changed the data file $DATA_DIR/smoke-marker"
+          echo "ok: three items removed, folders and data kept"
+
+      # e. An install after an uninstall, onto the folders that are left.
+      - name: Install again after the uninstall
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          . "$RUNNER_TEMP/smoke/lib.sh"
+          run_installer
+          [ "$INST_RC" = 0 ] || die "the install after the uninstall failed (exit $INST_RC)"
+          out_has "Karambit $VERSION is installed." || die "the installer did not say 'Karambit $VERSION is installed.'"
+          check_installed
+          [ -f "$DATA_DIR/smoke-marker" ] || die "the install removed the data file $DATA_DIR/smoke-marker"
+
   # The release is a DRAFT. releases/latest does not see it until the owner publishes it.
   # Do NOT mark it as a pre-release: releases/latest skips pre-releases, and the one-line
   # install command uses releases/latest.
   release:
     name: attest and draft release
-    needs: build
+    needs: [build, smoke]
     if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 15
