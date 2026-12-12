@@ -362,36 +362,57 @@ What a doctor result does and does not prove:
 ## Release installer and updater
 
 The release installer (`scripts/karambit-install.sh`, the release file `karambit-install.sh`) and
-`karambit update` put a release build on the Mac. This section states what they trust and what
-they do not prove. The commands are in [reference](reference.md#install-and-update).
+`karambit update` put a release build on the Mac. `--uninstall` of the same script removes it. This
+section states what they trust and what they do not prove. The commands are in
+[reference](reference.md#install-and-update).
 
 ### What the installer and the updater trust
 
 - **GitHub release hosting and TLS.** The installer script, `SHA256SUMS` and the tarball come from
   GitHub over HTTPS (TLS 1.2 or later; redirects must be HTTPS). TLS uses the system trust store.
-- **A checksum from the same release.** `SHA256SUMS` is a file of the same release as the tarball.
-  It detects a damaged or incomplete download and nothing more. It does not show who made the release.
+  This is all that the strict command trusts. `karambit update` fetches no script (see below).
+- **The host of the project site, for the short command only.** The short command fetches the script
+  from `karambit.carbonx1.in`, and the site redirects to GitHub. The site is one more party: it
+  can choose which script you run (see below).
+- **A checksum from the same release.** `SHA256SUMS` is a file of the same release as the tarball
+  and as the installer script. It detects a damaged or incomplete download and nothing more. It does
+  not show who made the release. A person who controls the release controls the script, the
+  checksum file and the tarball, so the checksum cannot catch that person.
 - **Build provenance, only when `gh` is installed and signed in to github.com.** `gh attestation
   verify` checks a Sigstore attestation that GitHub made. It ties the tarball to the release workflow
   file of this repository, the tag `v<version>` and a GitHub-hosted runner. The installer checks the
   tarball only. Without `gh`, or when `gh` is not signed in, the installer prints
-  `provenance: NOT verified` and goes on, unless you pass `--require-provenance`.
+  `provenance  NOT verified` and goes on, unless you pass `--require-provenance`. So provenance is
+  checked only when `gh` is signed in, or when you require it.
 - **An ad-hoc signature.** It carries no publisher identity. The installer checks only that the
   seal is valid and that the hardened runtime flag is set.
-- **No notarization, no Gatekeeper check, no independent signing key.** `curl` sets no quarantine
-  attribute, so Gatekeeper does not look at these binaries. There is no Apple Developer ID and no
-  key outside GitHub (for example minisign) that signs a release.
+- **No notarization, no Gatekeeper check, no independent signing key yet.** `curl` sets no
+  quarantine attribute, so Gatekeeper does not look at these binaries. There is no Apple Developer
+  ID and no key outside GitHub (for example minisign) that signs a release.
 
-### The one-line command and `karambit update`
+### The install commands and `karambit update`
 
-The one-line command runs a script that it downloads over TLS. Nothing checks that script before
-it runs. A partly downloaded script does nothing: the file holds only function definitions and one
-last line that starts the program.
+There are two install commands. Both run a script that they download over TLS. Nothing checks that
+script before it runs. A partly downloaded script does nothing: the file holds only function
+definitions and one last line that starts the program.
+
+- **The strict command** downloads `karambit-install.sh` from the latest release on GitHub. It sets
+  `--proto '=https'` and `--tlsv1.2`. It trusts GitHub release hosting and TLS. The script and
+  `SHA256SUMS` come from the same release, so a person who controls the release controls both.
+- **The short command** (`https://karambit.carbonx1.in/install.sh`) answers with a redirect to the
+  same script in the latest release. The site holds no copy of the script. The short command sets
+  no `--proto` limit, so curl follows the redirect under its own defaults. It adds the project
+  site host (its account, its DNS and its TLS) as one more party that can choose which script you
+  run. That party can send you to a script that is not the release script. A script that is not the
+  release script is not bound by any check in this section. It runs as you. The release attests
+  `karambit-install.sh`, but neither command checks that before it runs the script. To check it
+  first, download the script and run `gh attestation verify` on it.
 
 `karambit update` runs the installer that is built into the installed binary. So it fetches only
-data (`SHA256SUMS` and the tarball) that the built-in code then checks. The code that checks the
-download comes from the installed, pinned binary, not from the network. The built-in installer
-still runs `activate.sh` from the tarball (see below).
+data (`SHA256SUMS` and the tarball) that the built-in code then checks. It fetches no script, and it
+does not use the project site. The code that checks the download comes from the installed, pinned
+binary, not from the network. The built-in installer still runs `activate.sh` from the tarball (see
+below). An update is only as trustworthy as the binary that is installed.
 
 `update` is human-only at the CLI (`fence::Verb::Update`). It is not an authorization boundary by
 itself. The fence relies on agent detection (section 4). For an existing vault, the authoritative
@@ -402,13 +423,17 @@ guard is the daemon-side `HelperPin` fence during pin staging.
 This is someone who can replace the release files: the GitHub account, a token with write access to
 releases, or the hosting itself.
 
-- **No `gh` on your Mac.** The attacker replaces the tarball, `SHA256SUMS` and the script together.
-  The checksum matches. Their code runs as you at install or update. Your Touch ID then pins it.
+- **No `gh` on your Mac, or `gh` not signed in.** The attacker replaces the tarball, `SHA256SUMS`
+  and the script together. The checksum matches. Their code runs as you at install or update. Your Touch ID then pins it.
   Touch ID proves that a human approved. It does not prove that the binaries are good. The staging
   step is in `activate.sh`, which comes from the tarball, so hostile files can also skip it. Code
   that runs as you can edit the pin files anyway (section 4).
-- **`gh` installed and signed in.** Replaced files fail the provenance check, unless the attacker
-  can also run the release workflow of this repository on a `v<version>` tag. A person with push
+- **`gh` installed and signed in.** Replaced files fail the provenance check of `karambit update`
+  and of the real installer, unless the attacker can also run the release workflow of this
+  repository on a `v<version>` tag. The install commands run the script that the release or the site
+  gives them. A replaced script can leave out the check, so the check does not protect against a
+  hostile script. `--require-provenance` is a flag of the script, so a hostile
+  script ignores it. Only `karambit update` runs a built-in checking script. A person with push
   access to tags can do that, and can also change the workflow file on that tag. The attestation
   protects against file replacement after the build. It does not protect against a hostile or
   compromised maintainer account.
@@ -416,6 +441,10 @@ releases, or the hosting itself.
   than the installed version: there is no downgrade without `--version`. An older genuine tarball
   that is renamed to a newer version is caught only by the provenance check, because the tag does
   not match. So it is not caught without `gh`.
+- **Control of the project site host (short command only).** This is someone who controls the site
+  account, its DNS or its TLS certificate, without control of the release. They can redirect the
+  short command to another script. That script runs as you and ignores every check. The strict
+  command and `karambit update` do not use the site, so they are not affected.
 - **A network attacker without a valid certificate.** Only TLS stops this attacker.
 
 ### Why the helper pin still needs Touch ID
@@ -435,6 +464,42 @@ Limits:
   the binaries and the pin files are user-writable (section 4).
 - If no installed `karambit` exists but a vault does, staging is skipped, as `install.sh` did
   before. The new binaries then do not match the pins. This behaviour is unchanged.
+
+### What `--uninstall` checks and what it keeps
+
+`--uninstall` removes three paths: `karambit` and `karambit-se-helper` in the bin folder, and
+`Karambit.app` in the app folder. It removes no folder. It never uses `sudo` and needs no network.
+It does not remove any other file.
+
+- **It proves each item first, before it changes anything.** A program must be a regular file, not a
+  symbolic link. You must own it. It must have a valid code signature with the hardened runtime and
+  the code signing identifier of the Karambit program (`karambit` or `karambit-se-helper`, with an
+  optional build suffix). Only after these proofs does it run the CLI, and only for `--version`; the
+  output must be `karambit <version>`. The app must be a directory that you own, not a symbolic link,
+  with no symbolic link in `Contents` or `Contents/MacOS`, the bundle identifier
+  `dev.local.karambit`, and regular files `Contents/Info.plist` and `Contents/MacOS/karambit-gui`.
+  If any proof fails, nothing is removed. The installer names each failed file and prints the `rm`
+  command to run by hand.
+- **It stops the daemon first** with `karambit daemon stop`, which is human-only. An agent or an SSH
+  caller is refused, and then nothing is removed. This prevents a daemon that keeps serving leases
+  from a binary that is gone. It also refuses while the app is open.
+- **It re-checks each path just before it removes it.** A path that became a symbolic link after the
+  proof is not removed. A check before a removal is not atomic. A same-user process can still race
+  it, but a same-user process can remove these files without the installer (section 4).
+- **It never deletes user data.** It keeps the vault folder `~/.local/share/karambit` (or the folder
+  that `KARAMBIT_DIR` names): the vault, the keys, the trust pins, the configuration and the audit
+  log. It also keeps the app data in `~/Library`. It prints where that data is.
+
+Limits:
+
+- The proof shows that a file looks like a Karambit file. It does not show that the file is genuine.
+  The signature is ad hoc and has no publisher identity, so any same-user program can carry the same
+  identifier. The proof guards against removing the wrong file by mistake. It is not a defense
+  against code that already runs as you.
+- The trust pins stay in the vault. After an uninstall there is no installed trusted `karambit` to
+  stage the pins of a new build (see the limits in
+  [Why the helper pin still needs Touch ID](#why-the-helper-pin-still-needs-touch-id)). A later
+  install of a build that is not byte-identical to the removed one does not match the pins.
 
 ### Test hook
 
@@ -468,8 +533,9 @@ is good.
 ### Not exercised
 
 At this commit the release workflow has not run, and no release made by it exists. The installer is
-not exercised against a real release. The real download and the real `gh attestation verify` call
-were not run. `scripts/test-install.sh` tests the installer only with local files and a stand-in `gh`.
+not exercised against a real release. The real download, the real `gh attestation verify` call and
+the redirect of the short command were not run. `scripts/test-install.sh` tests the installer and
+`--uninstall` only with local files, stub binaries and a stand-in `gh`.
 
 ## Helper, launch-channel and binding implementation history
 
