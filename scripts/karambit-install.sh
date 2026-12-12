@@ -107,6 +107,9 @@ Karambit installer for macOS on Apple Silicon.
 Install the latest release:
   curl -fsSL https://karambit.carbonx1.in/install.sh | sh
 
+The same, straight from GitHub (it does not use the project site):
+  curl --proto '=https' --tlsv1.2 -fsSL https://github.com/AmazingCarbon/karambit/releases/latest/download/karambit-install.sh | sh
+
 To pass a flag through the one-line command, put it after "sh -s --":
   curl -fsSL https://karambit.carbonx1.in/install.sh | sh -s -- --cli-only
 
@@ -601,6 +604,24 @@ print_data() {
   fi
 }
 
+# print_vault_note VERSION: say that the vault trusts the build that was removed. The vault
+# keeps SHA-256 pins of the binaries, and a new build can only be added by an installed,
+# trusted build. A release of one version is always the same bytes. VERSION may be empty.
+print_vault_note() {
+  if [ ! -d "$KDIR/keys" ]; then return 0; fi
+  if [ -z "$1" ]; then
+    say "Your vault trusts the Karambit build that you removed. A different build cannot open it."
+    say "Install the same version again first, then run 'karambit update'."
+    say "This works when the removed copy came from a release. A copy built from source cannot be downloaded again."
+    return 0
+  fi
+  say "Your vault trusts the Karambit build that you removed ($1). A different build cannot open it."
+  say "To use the vault again later, install that same version first, then update:"
+  say "  curl -fsSL https://karambit.carbonx1.in/install.sh | sh -s -- --version $1"
+  say "  karambit update"
+  say "This works when the removed copy came from a release. A copy built from source cannot be downloaded again."
+}
+
 # remove_path KIND PATH: remove one proven path. KIND is file or app. A path that became a
 # symbolic link after the proof is refused. Afterwards the path must be gone.
 remove_path() {
@@ -629,6 +650,7 @@ uninstall_main() {
 
   # 1. Prove every item that exists, before anything is stopped or removed.
   step 1 3 "Check what is installed"
+  U_VER=""
   HAS_CLI=0
   HAS_HELPER=0
   HAS_APP=0
@@ -651,7 +673,7 @@ uninstall_main() {
       CLI_OUT="$("$U_CLI" --version 2>/dev/null </dev/null)" || CLI_OUT=""
       CLI_VER="${CLI_OUT#karambit }"
       case "$CLI_OUT" in
-        "karambit "*) if valid_version "$CLI_VER"; then CLI_NOTE=" ($CLI_OUT)"; fi ;;
+        "karambit "*) if valid_version "$CLI_VER"; then CLI_NOTE=" ($CLI_OUT)"; U_VER="$CLI_VER"; fi ;;
       esac
       if [ -z "$CLI_NOTE" ]; then add_bad "$U_CLI" "does not print 'karambit <version>' for --version"; fi
     fi
@@ -715,6 +737,7 @@ uninstall_main() {
   say ""
   say "Karambit is removed."
   print_data
+  print_vault_note "$U_VER"
   say "To install again: curl -fsSL https://karambit.carbonx1.in/install.sh | sh"
   exit 0
 }

@@ -463,7 +463,14 @@ Limits:
 - The installer is a same-user program. It has no more power than a same-user process already has:
   the binaries and the pin files are user-writable (section 4).
 - If no installed `karambit` exists but a vault does, staging is skipped, as `install.sh` did
-  before. The new binaries then do not match the pins. This behaviour is unchanged.
+  before. The new binaries then do not match the pins unless they are the same build as before.
+  The pin behaviour is unchanged: the refusal is correct. The installer now says so. It runs
+  `karambit status`, which needs no Touch ID and writes no pin. `status` refuses a daemon whose
+  binary is not on the daemon pin list. The installer prints `Karambit is ready` only when `status`
+  finishes. Otherwise it prints a warning and the fix: install the version you had before
+  (`--version X`), then run `karambit update`. `status` does not check the helper pin. This is
+  accepted, because one release has one fixed pair of CLI and helper. `karambit recover` is not a
+  way out: it sends its request to the same daemon check, so it is refused too.
 
 ### What `--uninstall` checks and what it keeps
 
@@ -499,7 +506,14 @@ Limits:
 - The trust pins stay in the vault. After an uninstall there is no installed trusted `karambit` to
   stage the pins of a new build (see the limits in
   [Why the helper pin still needs Touch ID](#why-the-helper-pin-still-needs-touch-id)). A later
-  install of a build that is not byte-identical to the removed one does not match the pins.
+  install of a build that is not byte-identical to the removed one does not match the pins. When
+  the keys folder exists, the uninstall prints the removed version and the command to install it
+  again (`--version X`), then `karambit update`. That install matches the pins, because a release of
+  one version is always the same bytes. Then `update` stages the new pins through the trusted pair.
+  This works only when the removed copy came from a release. A copy built from source has other
+  bytes than the release with the same number, and the installer cannot tell the two apart. Nothing
+  downloads such a copy again, and `karambit recover` does not help. The text of the uninstall and of
+  the install warning says this, and the documentation tells the owner not to uninstall a source build.
 
 ### Test hook
 

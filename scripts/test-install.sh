@@ -203,7 +203,10 @@ write_stub_source() {
 /* A stand-in for a Karambit binary. It opens nothing except the log file it is told to use.
    --version prints the version and is not logged (the installer calls it to read the
    installed version). "sleep" waits 60 seconds (the "app is open" case kills it). "status"
-   prints one line. Any other call is logged as: NAME ARG1 ARG2 ... */
+   prints one line. With KARAMBIT_STUB_PIN=mismatch, "status" does what the real karambit does
+   when its binary is not on the pin list of the vault (crates/core/src/daemon.rs,
+   verify_daemon; crates/cli/src/main.rs, main): one line on stderr, exit 1.
+   Any other call is logged as: NAME ARG1 ARG2 ... */
 int main(int argc, char **argv) {
   const char *log;
   const char *fail;
@@ -231,7 +234,14 @@ int main(int argc, char **argv) {
   }
   fail = getenv("KARAMBIT_STUB_FAIL");
   if (fail != NULL && argc > 1 && strcmp(fail, argv[1]) == 0) return 1;
-  if (argc > 1 && strcmp(argv[1], "status") == 0) printf("stub status: all good\n");
+  if (argc > 1 && strcmp(argv[1], "status") == 0) {
+    const char *pin = getenv("KARAMBIT_STUB_PIN");
+    if (pin != NULL && strcmp(pin, "mismatch") == 0) {
+      fprintf(stderr, "karambit: refusing to use an unverified daemon: %s is not the pinned karambit (see `karambit helper pin`)\n", argv[0]);
+      return 1;
+    }
+    printf("stub status: all good\n");
+  }
   return 0;
 }
 EOF
@@ -1376,7 +1386,7 @@ case_36_uninstall_through_stdin() {
 }
 
 case_37_reinstall_after_uninstall() {
-  begin_case "install again after an uninstall that kept the data"
+  begin_case "install again after an uninstall that kept the data: the same build"
   install_full 37
   put_user_data
   run_inst /bin/sh --uninstall
@@ -1389,7 +1399,8 @@ case_37_reinstall_after_uninstall() {
   expect "the keys folder is still there" test -f "$H/.local/share/karambit/keys/k1"
   expect "no pin staging (there was no installed CLI)" log_lacks 'helper pin'
   expect "no staging text" lacks_text 'staging pins'
-  expect "next: nothing" out_line 'Next: nothing. Karambit is ready (try: karambit status).'
+  expect "status finished, so the vault accepts this build: ready" out_line 'Next: nothing. Karambit is ready (try: karambit status).'
+  expect "no warning" lacks_text 'WARNING'
   end_case
 }
 
@@ -1514,6 +1525,7 @@ case_41_help_text() {
   run_env /bin/sh "$INSTALL" --help
   expect "exit 0" rc_zero
   expect "one-line command" has_out 'curl -fsSL https://karambit.carbonx1.in/install.sh | sh'
+  expect "direct GitHub command" has_out "curl --proto '=https' --tlsv1.2 -fsSL https://github.com/AmazingCarbon/karambit/releases/latest/download/karambit-install.sh | sh"
   expect "flag pass-through" has_out 'curl -fsSL https://karambit.carbonx1.in/install.sh | sh -s -- --cli-only'
   for flag in --check --cli-only --version --require-provenance --update --uninstall; do
     expect "flag $flag" has_out "$flag"
@@ -1547,6 +1559,101 @@ case_42_colour() {
   XENV=(TERM=xterm-256color)
   run_env /bin/sh "$INSTALL"
   expect "no terminal: no ESC byte" no_esc
+  end_case
+}
+
+case_43_uninstall_with_vault() {
+  begin_case "--uninstall with a vault: the version and the command to install it again"
+  install_full 43
+  put_user_data
+  run_inst /bin/sh --uninstall
+  expect "exit 0" rc_zero
+  expect "vault note: the version" has_out 'Your vault trusts the Karambit build that you removed (9.9.9). A different build cannot open it.'
+  expect "vault note: the way back" out_line 'To use the vault again later, install that same version first, then update:'
+  expect "vault note: install command" out_line '  curl -fsSL https://karambit.carbonx1.in/install.sh | sh -s -- --version 9.9.9'
+  expect "vault note: update command" out_line '  karambit update'
+  expect "vault note: source build limit" out_line 'This works when the removed copy came from a release. A copy built from source cannot be downloaded again.'
+  expect "the note is after the data list" test "$(grep -n '^Your data was NOT removed:' "$CASE_DIR/out" | cut -d: -f1)" -lt "$(grep -n '^Your vault trusts' "$CASE_DIR/out" | cut -d: -f1)"
+  expect "the install-again line is still last" test "$(last_out_line)" = 'To install again: curl -fsSL https://karambit.carbonx1.in/install.sh | sh'
+  end_case
+}
+
+case_44_uninstall_without_vault() {
+  begin_case "--uninstall without a keys folder: no vault note"
+  install_full 44
+  mkdir -p "$H/Library/Application Support/dev.local.karambit"
+  echo "app data" > "$H/Library/Application Support/dev.local.karambit/state"
+  run_inst /bin/sh --uninstall
+  expect "exit 0" rc_zero
+  expect "the data block names the app data" out_line 'Your data was NOT removed:'
+  expect "no vault note" lacks_text 'trusts'
+  expect "no update command" lacks_text 'karambit update'
+  install_full 44b
+  mkdir -p "$H/.local/share/karambit"
+  run_inst /bin/sh --uninstall
+  expect "a vault folder without keys: exit 0" rc_zero
+  expect "a vault folder without keys: no vault note" lacks_text 'trusts'
+  end_case
+}
+
+# A vault, and no installed karambit: the uninstall removed it (or it never was installed).
+case_45_vault_without_cli_build_matches() {
+  begin_case "install onto a vault with no installed CLI, the build matches: ready"
+  new_env 45
+  put_user_data
+  run_inst /bin/sh
+  expect "exit 0" rc_zero
+  expect "the CLI is installed" cmp -s "$BIN/karambit" "$STUBS/cli999"
+  expect "log: status ran" log_has '^cli999 status$'
+  expect "log: no pin staging" log_lacks 'helper pin'
+  expect "ready is the last line" test "$(last_out_line)" = 'Next: nothing. Karambit is ready (try: karambit status).'
+  expect "no warning" lacks_text 'WARNING'
+  end_case
+}
+
+case_46_vault_without_cli_build_differs() {
+  begin_case "install onto a vault with no installed CLI, the build does not match: warning and fix"
+  new_env 46a
+  put_user_data
+  XENV=(KARAMBIT_STUB_PIN=mismatch SHELL=/bin/zsh)
+  run_inst /bin/sh
+  expect "exit 0 (the files are installed)" rc_zero
+  expect "the CLI is installed" cmp -s "$BIN/karambit" "$STUBS/cli999"
+  expect "the app is installed" test -d "$APPS/Karambit.app"
+  expect "the status output is shown" has_out 'is not the pinned karambit'
+  expect "installed line" out_line 'Karambit 9.9.9 is installed.'
+  expect "warning" out_line 'WARNING: the vault on this Mac trusts another Karambit build. This build cannot open it.'
+  expect "fix line" out_line 'Fix: install the version you had before, then update it (Touch ID):'
+  expect "install command" out_line '  curl -fsSL https://karambit.carbonx1.in/install.sh | sh -s -- --version X'
+  expect "update command" out_line '  karambit update'
+  expect "how to find the version" out_line "X is that version ('--uninstall' prints it). If you do not know it, try a release:"
+  expect "source build limit" out_line 'This works when that copy came from a release. A copy built from source cannot be downloaded again.'
+  expect "no pin command advice" out_line "Do not run 'karambit helper pin' now. It needs an installed build that the vault trusts."
+  expect "the order: fix, then X, then helper pin" test "$(grep -n '^Fix: install' "$CASE_DIR/out" | cut -d: -f1)" -lt "$(grep -n '^X is that version' "$CASE_DIR/out" | cut -d: -f1)"
+  expect "the order: X, then helper pin" test "$(grep -n '^X is that version' "$CASE_DIR/out" | cut -d: -f1)" -lt "$(grep -n "^Do not run 'karambit helper pin'" "$CASE_DIR/out" | cut -d: -f1)"
+  expect "the warning block is last: the helper pin sentence is the last line" test "$(last_out_line)" = "Do not run 'karambit helper pin' now. It needs an installed build that the vault trusts."
+  expect "the PATH hint names update, not status" out_line "  \"$BIN/karambit\" update"
+  expect "no ready line" lacks_text 'Karambit is ready'
+  expect "no init line" lacks_text 'karambit init'
+  expect "no pin staging was tried" log_lacks 'helper pin'
+  new_env 46b
+  put_user_data
+  XENV=(KARAMBIT_STUB_FAIL=status)
+  run_inst /bin/sh
+  expect "status failed for another reason: exit 0" rc_zero
+  expect "conditional warning" out_line 'WARNING: a vault exists on this Mac and no installed Karambit approved this build.'
+  expect "conditional warning: the refusal" out_line 'If this is not the same release as before, Karambit refuses to open the vault.'
+  expect "conditional: the fix" out_line '  curl -fsSL https://karambit.carbonx1.in/install.sh | sh -s -- --version X'
+  expect "conditional: no ready line" lacks_text 'Karambit is ready'
+  new_env 46c
+  put_installed "$STUBS/cli999" "$APP999"
+  put_keys
+  XENV=(KARAMBIT_STUB_FAIL=status)
+  run_inst /bin/sh --version 9.9.9
+  expect "installed CLI, same binaries, status failed: exit 0" rc_zero
+  expect "not ready" lacks_text 'Karambit is ready'
+  expect "not the vault warning (the installed CLI was there)" lacks_text 'WARNING'
+  expect "the next line asks for another status" out_line "Next: run 'karambit status' again. It did not finish (see the note above)."
   end_case
 }
 
@@ -1615,6 +1722,10 @@ case_39_constants
 case_40_pack_new_refusals
 case_41_help_text
 case_42_colour
+case_43_uninstall_with_vault
+case_44_uninstall_without_vault
+case_45_vault_without_cli_build_matches
+case_46_vault_without_cli_build_differs
 
 echo
 echo "$PASSED passed, $FAILED failed"

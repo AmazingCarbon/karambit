@@ -58,6 +58,10 @@ All notable changes to Karambit are listed here. The format follows
 - `--uninstall` of the release installer removes the CLI, the helper and the app. It keeps the vault
   and all other data and prints where the data is. It proves that each file is a Karambit file before
   it changes anything, stops the daemon first, refuses while the app is open, and never uses `sudo`.
+  When a vault exists, it prints the removed version and the command to install it again. An install
+  onto a vault with no installed `karambit` prints `ready` only when `karambit status` finishes. If
+  the vault trusts another build, it prints a warning and the fix (`--version X`, then `karambit update`).
+  `--help` also shows the direct GitHub command.
 - `karambit update` and `karambit update --check` install the latest release, or print one line about it.
   `--version X` and `--require-provenance` pass through to the installer. Both commands are human-only:
   an agent or an SSH caller is refused. `update` runs the installer that is built into the `karambit`

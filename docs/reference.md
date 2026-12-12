@@ -343,6 +343,12 @@ including YOLO. The staged pins are the old and the new hashes together: the old
 trusted until you run `karambit helper pin` (Touch ID), and activation prints that as the next step.
 On a Mac with no vault it prints `Next: karambit init --paper`.
 
+With a vault and no installed `karambit` (for example after `--uninstall`), there is no trusted pair
+to stage the pins. Activation then trusts only the new `karambit status`: it prints
+`Next: nothing. Karambit is ready` when `status` finishes. When `status` refuses the new build, it
+prints a warning, `--version X` for the install of the version you had before, and `karambit update`.
+Do not run `karambit helper pin` in that state. It needs an installed build that the vault trusts.
+
 ### Uninstall
 
 ```sh
@@ -372,6 +378,14 @@ The uninstall keeps all user data, and it prints which of these exist: the vault
 `KARAMBIT_DIR` names) and the app data in `~/Library/Application Support`, `~/Library/WebKit` and
 `~/Library/Caches` under `dev.local.karambit`. Remove them by hand, only when you no longer need
 the secrets. When Karambit is not installed, it says so and changes nothing.
+
+If you built Karambit from source and you want to use the vault again, do not uninstall. No release
+has the same bytes as your build, so no release can match the pins. When the keys folder of the
+vault exists, the uninstall also prints the version that it removed and
+the command to install that version again (`... | sh -s -- --version X`), then `karambit update`. The
+vault trusts the removed build. A different build cannot open the vault until an installed, trusted
+build approves it. A release of one version is always the same bytes, so installing that version
+again matches the pins. `karambit update` then stages the pins of the newer build (Touch ID).
 
 `./install.sh --dist DIR` builds and signs as usual, writes the release files into `DIR` and
 installs nothing. The release workflow uses it; see [releasing.md](releasing.md). What the checks do
