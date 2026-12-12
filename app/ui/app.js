@@ -4068,6 +4068,198 @@ document.addEventListener("keydown", (e) => {
   }
 });
 
+// ---------- access requests from agents ----------
+// A detected agent asks for temporary access to exact secret names. The human approves
+// (the daemon asks for Touch ID) or denies. The page never opens the dialog by itself:
+// an agent chooses when a request arrives, so it only gets a badge and one toast.
+let accessRequests = [];
+let accessRequestsInFlight = null; // promise of the running refresh, or null
+let accessRequestsShownKey = ""; // joined ids of the cards in the dialog
+const announcedAccessRequests = new Set();
+const decidingAccessRequests = new Set(); // ids with a decision (Touch ID) in progress
+// An agent can cancel or re-file a request at any moment. When that redraws the open dialog,
+// Approve stays off for a short time so a card cannot move under the pointer just before a click.
+const ACCESS_REQUEST_HOLD_MS = 1500;
+let accessRequestHoldUntil = 0; // timestamp (ms) until which Approve is held
+let accessRequestHoldTimer = 0;
+
+const accessRequestKey = (list) => list.map((r) => r.id).join("\n");
+
+function accessExpiresText(expires) {
+  if (!Number.isFinite(expires)) return "";
+  const left = Math.max(0, Math.floor(expires - Date.now() / 1000));
+  if (left <= 0) return "Expires now";
+  return left >= 60 ? `Expires in ${Math.floor(left / 60)} min ${left % 60} s` : `Expires in ${left} s`;
+}
+
+async function refreshAccessRequests(force = false) {
+  if (!metadataActive()) return;
+  if (accessRequestsInFlight) {
+    if (!force) return;
+    // A decision was just made: wait for the poll that may predate it, then read again.
+    while (accessRequestsInFlight) await accessRequestsInFlight.catch(() => {});
+  }
+  const run = loadAccessRequests();
+  accessRequestsInFlight = run;
+  try { await run; } finally { if (accessRequestsInFlight === run) accessRequestsInFlight = null; }
+}
+
+async function loadAccessRequests() {
+  let list = [];
+  let fresh = false;
+  try {
+    // invoke, not call: a failed poll must not show an error toast.
+    const got = await invoke("access_requests");
+    if (Array.isArray(got)) {
+      list = got.filter((r) => r && typeof r === "object" && typeof r.id === "string");
+      fresh = true;
+    }
+  } catch { list = []; } // older daemon or backend: hide the badge quietly
+  accessRequests = list;
+  renderAccessRequestBadge();
+  const dialog = $("requests-dialog");
+  if (dialog.open) {
+    if (accessRequestKey(list) !== accessRequestsShownKey) renderAccessRequestCards(true);
+    else updateAccessRequestExpiry();
+  }
+  for (const r of list) {
+    if (announcedAccessRequests.has(r.id)) continue;
+    announcedAccessRequests.add(r.id);
+    const kind = (r.requester && typeof r.requester.kind === "string" && r.requester.kind) || "An agent";
+    const n = Array.isArray(r.secrets) ? r.secrets.length : 0;
+    toast(`${kind} asks for access to ${plural(n, "secret")}. See Access requests.`);
+  }
+  // Ids are unique, so an id missing from a good answer never comes back: forget it.
+  if (fresh) for (const id of announcedAccessRequests) if (!list.some((r) => r.id === id)) announcedAccessRequests.delete(id);
+}
+
+function renderAccessRequestBadge() {
+  const badge = $("requests-badge");
+  const n = accessRequests.length;
+  badge.hidden = n === 0;
+  if (n === 0) return;
+  const text = plural(n, "access request");
+  $("requests-badge-text").textContent = text;
+  badge.setAttribute("aria-label", `${text}. Open`);
+}
+
+function updateAccessRequestExpiry() {
+  for (const node of $("requests-list").querySelectorAll(".request-expires")) node.textContent = accessExpiresText(Number(node.dataset.expires));
+}
+
+function endAccessRequestHold() {
+  accessRequestHoldTimer = 0;
+  accessRequestHoldUntil = 0;
+  for (const card of $("requests-list").children) {
+    if (decidingAccessRequests.has(card.dataset.requestId)) continue;
+    const approve = card.querySelector(".request-approve");
+    if (approve) approve.disabled = false;
+  }
+}
+
+// hold: this is a redraw of an open dialog because the ids changed (not the first draw on open).
+function renderAccessRequestCards(hold = false) {
+  const box = $("requests-list");
+  clearTimeout(accessRequestHoldTimer);
+  accessRequestHoldTimer = 0;
+  accessRequestHoldUntil = hold ? Date.now() + ACCESS_REQUEST_HOLD_MS : 0;
+  const had = box.contains(document.activeElement) ? document.activeElement : null;
+  const hadId = had?.closest(".request-card")?.dataset.requestId;
+  const hadDeny = !!had?.classList.contains("request-deny");
+  accessRequestsShownKey = accessRequestKey(accessRequests);
+  if (!accessRequests.length) {
+    box.replaceChildren(el("p", { class: "muted small", textContent: "No pending requests." }));
+    return;
+  }
+  box.replaceChildren(...accessRequests.map(accessRequestCard));
+  if (hold) accessRequestHoldTimer = setTimeout(endAccessRequestHold, ACCESS_REQUEST_HOLD_MS);
+  if (hadId == null) return;
+  const card = [...box.children].find((c) => c.dataset.requestId === hadId);
+  // A held Approve cannot take focus: fall back to that card's Deny.
+  let target = card?.querySelector(hadDeny ? ".request-deny" : ".request-approve");
+  if (target?.disabled) target = card.querySelector(".request-deny");
+  if (target && !target.disabled) target.focus();
+  else box.querySelector(".request-deny:not(:disabled)")?.focus();
+}
+
+function openAccessRequests() {
+  renderAccessRequestCards();
+  openDialog($("requests-dialog"));
+  ($("requests-list").querySelector(".request-deny:not(:disabled)") || $("requests-close")).focus();
+}
+
+function accessRequestCard(r) {
+  const who = r.requester && typeof r.requester === "object" ? r.requester : {};
+  const hours = Number(r.hours);
+  const chain = Array.isArray(who.chain) ? who.chain.map(String) : [];
+  const secretsList = Array.isArray(r.secrets) ? r.secrets : [];
+  const busy = decidingAccessRequests.has(r.id);
+  const deny = el("button", { type: "button", class: "btn request-deny", textContent: "Deny", disabled: busy });
+  const approve = el("button", { type: "button", class: "btn primary request-approve", textContent: "Approve", disabled: busy || Date.now() < accessRequestHoldUntil });
+  deny.onclick = () => { decideAccessRequest(r, false, deny).catch(() => {}); };
+  approve.onclick = () => { decideAccessRequest(r, true, approve).catch(() => {}); };
+  const card = el("div", { class: "request-card" },
+    el("div", { class: "request-head" },
+      el("strong", { textContent: `${who.kind || "agent"}${who.pid != null && Number.isFinite(Number(who.pid)) ? ` · pid ${Number(who.pid)}` : ""}` }),
+      who.session ? el("span", { class: "muted small", textContent: `session ${who.session}` }) : null),
+    who.cwd ? el("p", { class: "small" }, "Folder: ", el("span", { class: "mono", textContent: String(who.cwd) })) : null,
+    chain.length ? el("p", { class: "small", textContent: `Process: ${chain.join(" > ")}` }) : null,
+    el("ul", { class: "request-secrets" }, ...secretsList.map((s) => el("li", { class: "request-secret" },
+      el("span", { class: "mono", textContent: String(s.name) }),
+      levelBadge({ name: s.name, tier: s.tier, agent_allowed: s.agent_allowed, public: false })))),
+    Number.isFinite(hours) ? el("p", { class: "small", textContent: `For ${hoursLabel(hours)}` }) : null,
+    el("p", { class: "small", textContent: r.scope_label ? `Limits: ${r.scope_label}` : "No limits" }),
+    el("p", { class: "muted small", textContent: `Touch ID will show: “${r.prompt ?? ""}” for “${r.grantee_label ?? ""}”` }),
+    el("p", { class: "muted small request-expires", textContent: accessExpiresText(Number(r.expires)) }),
+    el("div", { class: "request-actions" }, deny, approve));
+  card.dataset.requestId = r.id;
+  card.querySelector(".request-expires").dataset.expires = String(Number(r.expires));
+  return card;
+}
+
+async function decideAccessRequest(r, approve, button) {
+  if (decidingAccessRequests.has(r.id)) return;
+  decidingAccessRequests.add(r.id);
+  const card = button.closest(".request-card");
+  const buttons = card ? [...card.querySelectorAll("button")] : [button];
+  for (const b of buttons) b.disabled = true;
+  try {
+    // Approve changes lease state: stop a running metadata poll from overwriting it.
+    if (approve) invalidateSecretMetadata();
+    let ok = false;
+    try {
+      await invoke("access_request_decide", { id: r.id, approve });
+      ok = true;
+    } catch (err) {
+      toast(String(err), true, approve ? "Couldn't approve the request" : "Couldn't deny the request");
+    }
+    if (ok) {
+      toast(approve ? "Temporary access given" : "Request denied");
+      if (approve) {
+        try { await loadSecrets(); } catch { /* call() already showed the error */ }
+      }
+    }
+    // Also after a failure: a failed approval ends the request in the daemon.
+    await refreshAccessRequests(true);
+    if (!accessRequests.length && $("requests-dialog").open) dismissDialog($("requests-dialog"));
+  } finally {
+    decidingAccessRequests.delete(r.id);
+    // The list may have been drawn again meanwhile: re-enable whatever card shows this id now.
+    const live = [...$("requests-list").children].find((c) => c.dataset.requestId === r.id);
+    if (live) {
+      for (const b of live.querySelectorAll("button")) b.disabled = false;
+      // A running hold keeps Approve off until its own timer ends it.
+      if (Date.now() < accessRequestHoldUntil) { const a = live.querySelector(".request-approve"); if (a) a.disabled = true; }
+    }
+  }
+}
+
+$("requests-badge").onclick = openAccessRequests;
+$("requests-close").onclick = () => dismissDialog($("requests-dialog"));
+setInterval(() => { refreshAccessRequests().catch(() => {}); }, METADATA_POLL_MS);
+window.addEventListener("focus", () => { refreshAccessRequests().catch(() => {}); });
+document.addEventListener("visibilitychange", () => { refreshAccessRequests().catch(() => {}); });
+
 function dismissDialog(dlg) {
   if (dlg.dispatchEvent(new Event("cancel", { cancelable: true }))) dlg.close();
 }

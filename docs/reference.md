@@ -28,7 +28,7 @@ The old `--touch`, `--agent`, `--human-only` and `--public` flags still work.
 ```sh
 karambit add stripe/prod-key                     # value via hidden prompt or stdin, never argv
 karambit add dev/db --access agents              # Agents · no prompt
-karambit add bank/pin --access me-touch          # Only me · Touch ID: `karambit run` refuses agents (unless a folder YOLO is active)
+karambit add bank/pin --access me-touch          # Only me · Touch ID: agents need temporary access you approved
 karambit ls                                      # ACCESS / NAME table, no values
 karambit run -e STRIPE_KEY=stripe/prod-key -- ./deploy.sh
 karambit run -- npm test                         # reads ./.karambit.env, else ./.env.schema (refs only, safe to commit)
@@ -37,6 +37,9 @@ karambit secure rebuild                          # put the original .env files b
 karambit get stripe/prod-key                     # human-only: clipboard, auto-clears
 karambit policy 'dev/*' --access agents          # relaxing is human-only + Touch ID
 karambit policy bank/pin --access me-touch       # tightening is always allowed
+karambit request stripe/prod-key --hours 1 --wait   # agent: ask the user for temporary access
+karambit request ls ; karambit request approve ID   # human-only: see and approve (one Touch ID)
+karambit request deny ID
 karambit add ci/email --access public       # not a secret: agents can read it, never redacted
 karambit mv stripe/prod-key payments/stripe      # rename: keeps value and access; human + Touch ID
 karambit mv stripe/ vendors/stripe/              # move a folder (both end in /); one Touch ID
@@ -97,7 +100,7 @@ prompt, Agents · Touch ID, Only me · Touch ID, and calls leases "temporary acc
 | Public | open | read it, never redacted | agent |
 | Agents | open | yes, no prompt | agent |
 | Agents + Touch ID | bio | yes, Touch ID each use or a lease | bio |
-| Only me + Touch ID | bio | blocked, except during an approved folder YOLO | bio; after one Touch ID, reused for 3h or until the screen locks |
+| Only me + Touch ID | bio | blocked, except with temporary access you approved | bio; after one Touch ID, reused for 3h or until the screen locks |
 
 No-prompt "Only me" is **retired**: `add` and `policy` refuse open tier + agents blocked + not
 public, because a same-user agent can read it anyway (see Limits). Old vaults: run
@@ -128,6 +131,8 @@ Policy rules:
 - Agents cannot create, rename or delete secrets, grant leases or start a folder YOLO, pin the helper,
   recover, rotate the backup or manage SSO portals and sign-in (a single table, `AGENT_DENIED_VERBS`,
   checked in both the CLI and the daemon). `get` and `--no-redact` are human-only too; `run`, `ls` and policy-permitted reads are not.
+- Agents can file, check and cancel an access request (`karambit request`). Listing, approving and
+  denying requests is human-only (the same fence row as `lease grant`).
 - `add` Touch ID is a policy gate (`add-requires-touch`), not crypto: encryption only needs the public key.
 - `karambit run` (Mode A) gives one prompt for all requested bio secrets, and redacts non-public Karambit-resolved literal values (4+ bytes) in the child's stdout/stderr. The child still holds the plain value; see [docs/threat-model.md](threat-model.md).
 
@@ -178,6 +183,57 @@ karambit daemon status ; karambit daemon stop      # stop = every lease ends
 - AWS profiles are served to `aws`/SDKs over a per-run loopback endpoint (ECS credentials format,
   random bearer token, closed on exit). No AWS keys in the child's environment.
 - The SE helper binary is pinned by SHA-256; after a reinstall run `karambit helper pin` (install.sh does it).
+
+
+### Access requests
+
+```sh
+karambit request stripe/prod-key --hours 1 --cwd ~/code/myapp --cmd /usr/bin/curl --uses 20 --wait
+karambit request status ID ; karambit request cancel ID      # agent: only the session that filed it
+karambit request ls ; karambit request approve ID ; karambit request deny ID    # human-only
+```
+
+- **Who can file.** Only a detected agent with a kernel session identity, and not over SSH. An agent
+  detected only from an environment marker cannot file. A human gets a message that points to
+  `karambit lease grant`. A blocked agent is refused like every other request.
+- **What it names.** Exact names of existing secrets, at most 32. No globs, no `sources/` names. Public and
+  Agents secrets are refused: they need no approval. `--hours` (default 3, max 168), `--cwd`, `--cmd`
+  (at most 8), `--script` and `--uses` are the same limits as `lease grant`.
+- **No free text.** The agent cannot add a message. The daemon fills in everything the user sees: the secret
+  names with their access levels, the requester (agent kind, process id, session id, working folder and
+  process chain, read from the kernel), the hours and the limits.
+- **Decision.** `approve` and `deny` are human-only (checked in the CLI and in the daemon). `approve` prints
+  each name with its access level, the requester, the limits, the expiry and the Touch ID text. Then the
+  daemon asks for one Touch ID. You cannot edit a request: approve or deny what is shown.
+- **Result.** Approval creates a normal lease for the requesting agent session only (not the agent kind, not
+  `any`), with the hours and limits of the request. It counts as one of the 8 leases of each secret and ends
+  like every lease.
+- **Touch ID prompt.** It is the lease grant prompt: `N secrets: a, b, c`, the grantee as `KIND session pid:N@START`,
+  the hours and the limits. When the names do not fit the 120-character field, it shows `N secrets (request ID)`.
+- **Life of a request.** Single use, in daemon memory only, 10 minutes. At most 4 open requests for each
+  session and 16 in total. At most 12 filings for each session and 48 in total in 10 minutes. Filing the same
+  set of names again replaces the old request and gives a new id. Blocking agents removes all pending
+  requests. A daemon restart drops them. A pending request of a session that ended expires within a few seconds.
+- **Checks at approval.** The requesting session still runs, the agent is not blocked, each secret file is
+  byte-for-byte what it was at filing (a changed value, access level, rename or delete refuses), and the
+  folder and command limits (with file hashes) are unchanged. If a check fails, or Touch ID is canceled,
+  the request ends in state `failed`. The agent must file a new one.
+- **`--wait`.** Polls until the user answers or the request expires. Exit 0 means approved. Exit 125 with
+  `request_denied` (denied, or the approval did not complete) or `request_expired`. With `--json` the filed
+  request (with an `ask_user` command for the user) is printed first, then the result.
+- **Audit.** Filing, cancel, approve and deny (intent and outcome), denied, approved, failed and expired are
+  logged with the names. Listing and status polling are not.
+- **App.** A badge in the sidebar and one notice when a request arrives. The app does not open a dialog by
+  itself. The "Access requests" dialog shows the same details with Approve and Deny. Approve asks for
+  Touch ID once, in the daemon. When the list changes, Approve is disabled for a short time.
+- **Refusals.** When an agent that can file is refused an Agents · Touch ID or Only me · Touch ID secret,
+  the refusal's `next` text gives the exact `karambit request ... --wait` command.
+
+An agent chooses when a request appears. Touch ID approves what is listed, so read the names, access levels,
+requester and limits before you approve. For a long list the prompt shows only a count and the request id,
+so the app and the `approve` output are the only place to read the full list. Approval gives the listed
+secrets to that agent session for the time shown, and a released value cannot be recalled. An agent can ask
+again after a denial, within the rate limit. Deny, or block the agent, to stop it.
 
 
 ## YOLO for a folder

@@ -73,7 +73,9 @@ karambit sso portal limit main 8h          # sign out 8 h after each sign-in (90
   and region all match the ones saved in the profile, so editing or renaming a portal in config
   can't redirect existing profiles to a different org.
 - An SSO profile is an account + role with the usual access level (Agents, Agents + Touch ID,
-  Only me + Touch ID). The daemon refreshes the SSO token (about 2 minutes before it expires, even
+  Only me + Touch ID). An agent can use an Only me + Touch ID profile only while it holds temporary
+  access you approved for that profile (`karambit lease grant aws/NAME`, or an approved
+  `karambit request`); a folder YOLO does not cover `aws/`. The daemon refreshes the SSO token (about 2 minutes before it expires, even
   while no agent is using it) and the role credentials as they expire, so a long agent run keeps
   working until that portal's Identity Center session ends. How long that is gets set by your
   organization's IAM Identity Center admin (session duration: 8 hours by default, 15 minutes to

@@ -813,6 +813,50 @@ impl Karambit {
             .unwrap_or_default()
     }
 
+    /// Agent: ask the user for temporary access to exact secret names (no globs). The user decides in the app or with `karambit request approve`.
+    pub fn access_request(&self, names: &[String], hours: f64, scope: &daemon::Scope) -> Result<Value> {
+        self.require_init()?;
+        if !self.caller.is_agent() {
+            bail!("access requests are filed by agents; to give an agent temporary access use `karambit lease grant` or the Karambit app");
+        }
+        if !(hours > 0.0 && hours <= lease::MAX_HOURS) {
+            bail!("lease length must be between 0 and {} hours", lease::MAX_HOURS);
+        }
+        let mut scope = scope.clone();
+        if let Some(c) = &scope.cwd {
+            let canon = daemon::canon_dir(c);
+            if !std::path::Path::new(&canon).is_dir() {
+                bail!("--cwd {c}: no such directory");
+            }
+            scope.cwd = Some(canon);
+        }
+        daemon::request(&self.paths, &daemon::Req::AccessRequest { names: names.to_vec(), hours, scope })
+    }
+
+    /// Agent: the state of its own access request.
+    pub fn access_request_status(&self, id: &str) -> Result<Value> {
+        daemon::request(&self.paths, &daemon::Req::AccessRequestStatus { id: id.into() })
+    }
+
+    /// Agent: withdraw its own pending access request.
+    pub fn access_request_cancel(&self, id: &str) -> Result<Value> {
+        daemon::request(&self.paths, &daemon::Req::AccessRequestCancel { id: id.into() })
+    }
+
+    /// Human-only: pending access requests (empty if the daemon isn't running or is older).
+    pub fn access_requests(&self) -> Result<Vec<daemon::AccessRequestView>> {
+        self.require_human(fence::Verb::LeaseGrant, fence::Layer::Cli)?;
+        Ok(daemon::request_if_running(&self.paths, &daemon::Req::AccessRequestList)
+            .and_then(|v| serde_json::from_value(v["requests"].clone()).ok())
+            .unwrap_or_default())
+    }
+
+    /// Human-only: approve (one Touch ID in the daemon) or deny a pending access request.
+    pub fn access_request_decide(&self, id: &str, approve: bool) -> Result<Value> {
+        self.require_human(fence::Verb::LeaseGrant, fence::Layer::Cli)?;
+        daemon::request(&self.paths, &daemon::Req::AccessRequestDecide { id: id.into(), approve })
+    }
+
     /// Silently end leases on `names` (after a tightening change). Logged once.
     fn end_leases_internal(&self, names: &[String], why: &str, dispatch: impl Fn(daemon::Req) -> Result<Value>) {
         if names.is_empty() {
