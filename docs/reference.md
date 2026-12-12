@@ -134,11 +134,11 @@ Policy rules:
   reports it, and `secure` leaves it out of the schema with a warning.
 - Agents cannot create, rename or delete secrets, grant leases or start a folder YOLO, pin the helper,
   recover, rotate the backup or manage SSO portals and sign-in (a single table, `AGENT_DENIED_VERBS`,
-  checked in both the CLI and the daemon). `get` and `--no-redact` are human-only too; `run`, `ls` and policy-permitted reads are not.
+  checked in both the CLI and the daemon). Revealing a non-public value with `get` and using `--no-redact` are human-only. Agents can use `run` and `ls`, and read public entries with `get` if policy allows.
 - Agents can file, check and cancel an access request (`karambit request`). Listing, approving and
   denying requests is human-only (the same fence row as `lease grant`).
 - `add` Touch ID is a policy gate (`add-requires-touch`), not crypto: encryption only needs the public key.
-- `karambit run` (Mode A) gives one prompt for all requested bio secrets, and redacts non-public Karambit-resolved literal values (4+ bytes) in the child's stdout/stderr. The child still holds the plain value; see [docs/threat-model.md](threat-model.md).
+- `karambit run` (Mode A) gives one prompt for all requested bio secrets, and redacts exact matches of known values (4+ bytes) in child stdout and stderr. It also matches overlapping 16-byte fragments of values of 32+ bytes. Known values include resolved non-public vault values, backend secrets marked for redaction and AWS credentials and endpoint tokens handled by Karambit. The child still holds the plain value; see [docs/threat-model.md](threat-model.md).
 
 ## Leases (daemon)
 
@@ -277,7 +277,7 @@ folders included), with one Touch ID. The limits are the same: `--to`, `--hours`
 ### Access requests
 
 ```sh
-karambit request stripe/prod-key --hours 1 --cwd ~/code/myapp --cmd /usr/bin/curl --uses 20 --wait
+karambit request stripe/prod-key --hours 1 --cwd ~/code/myapp --cmd /usr/bin/curl --max-uses 20 --wait
 karambit request status ID ; karambit request cancel ID      # agent: only the session that filed it
 karambit request ls ; karambit request approve ID ; karambit request deny ID    # human-only
 ```
@@ -287,7 +287,7 @@ karambit request ls ; karambit request approve ID ; karambit request deny ID    
   `karambit lease grant`. A blocked agent is refused like every other request.
 - **What it names.** Exact names of existing secrets, at most 32. No globs, no `sources/` names. Public and
   Agents secrets are refused: they need no approval. `--hours` (default 3, max 168), `--cwd` (one folder;
-  `lease grant` takes several), `--cmd` (at most 8), `--script` and `--uses` are the same limits as `lease grant`.
+  `lease grant` takes several), `--cmd` (at most 8), `--script` and `--max-uses` are the same limits as `lease grant`.
 - **No free text.** The agent cannot add a message. The daemon fills in everything the user sees: the secret
   names with their access levels, the requester (agent kind, process id, session id, working folder and
   process chain, read from the kernel), the hours and the limits.
@@ -309,7 +309,7 @@ karambit request ls ; karambit request approve ID ; karambit request deny ID    
   the request ends in state `failed`. The agent must file a new one.
 - **`--wait`.** Polls until the user answers or the request expires. Exit 0 means approved. Exit 125 with
   `request_denied` (denied, or the approval did not complete) or `request_expired`. With `--json` the filed
-  request (with an `ask_user` command for the user) is printed first, then the result.
+  request (with an `ask_user` command for the user) goes to stdout, followed by the approval result if approved. JSON errors go to stderr. A failure before filing leaves stdout empty.
 - **Audit.** Filing, cancel, approve and deny (intent and outcome), denied, approved, failed and expired are
   logged with the names. Listing and status polling are not.
 - **App.** A badge in the sidebar and one notice when a request arrives. The app does not open a dialog by

@@ -23,6 +23,7 @@ const DELETING_SUFFIX: &str = ".karambit-deleting";
 pub enum SecureCmd {
     /// Put the original .env files back from the vault (human-only, Touch ID).
     Rebuild {
+        /// Project folder where Karambit restores the original files.
         #[arg(default_value = ".")]
         path: PathBuf,
         /// Overwrite files that already exist.
@@ -41,7 +42,7 @@ pub struct SecureArgs {
     /// Vault folder for this project (default: the directory name).
     #[arg(long)]
     pub name: Option<String>,
-    /// Access for the secrets: agents | agents-touch | me-touch.
+    /// Access level for the secrets: agents | agents-touch | me-touch.
     #[arg(long, value_parser = crate::parse_access, default_value = "agents-touch")]
     pub access: (Tier, bool),
     /// Preview only: show what would happen, change nothing.

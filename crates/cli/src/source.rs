@@ -9,22 +9,34 @@ use zeroize::Zeroizing;
 pub enum SourceCmd {
     /// Register a source with hidden input or stdin credentials.
     Add {
+        /// Name to register for this source.
         name: String,
+        /// Backend adapter kind (required). This build has no built-in adapters.
         #[arg(long)] kind: String,
+        /// Backend service endpoint (required).
         #[arg(long)] endpoint: String,
-        #[arg(long, default_value = "token")] auth_method: String,
-        #[arg(long)] policy: Option<String>,
+        /// Backend authentication method.
+        #[arg(long, default_value = "token", value_name = "METHOD")] auth_method: String,
+        /// Source policy as JSON. Default: {}.
+        #[arg(long, value_name = "JSON")] policy: Option<String>,
     },
     /// List non-secret source metadata.
     Ls,
     /// Remove a source.
-    Rm { name: String },
+    Rm {
+        /// Name of the source to remove.
+        name: String,
+    },
     /// Change a binding; --credential reads new credentials.
     Retarget {
+        /// Name of the source to change.
         name: String,
+        /// Replacement backend endpoint. Omit to keep the current endpoint.
         #[arg(long)] endpoint: Option<String>,
+        /// Read a new credential from hidden input or stdin. Omit to keep the current credential.
         #[arg(long)] credential: bool,
-        #[arg(long)] policy: Option<String>,
+        /// Replacement source policy as JSON. Omit to keep the current policy.
+        #[arg(long, value_name = "JSON")] policy: Option<String>,
     },
 }
 impl SourceCmd {
@@ -36,7 +48,10 @@ impl SourceCmd {
 #[derive(Subcommand)]
 pub enum RefCmd {
     /// Lint an env file or reference offline (no values resolved).
-    Check { input: String },
+    Check {
+        /// Env file path or reference to check.
+        input: String,
+    },
 }
 fn credential(name: &str) -> Result<SourceCredential> {
     let bytes = super::read_value(name)?;

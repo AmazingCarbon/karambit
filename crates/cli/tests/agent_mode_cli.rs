@@ -146,10 +146,10 @@ fn help_agent_and_root_help() {
     assert!(guide.status.success());
     let text = String::from_utf8_lossy(&guide.stdout);
     assert!(text.starts_with("karambit agent guide v1"));
-    for must in ["exit 125", "retry", "ask_user", "--status-fd", "needs_lease", "no_vault", "Never run it yourself"] {
+    for must in ["exit 125", "retry", "ask_user", "--status-fd", "needs_lease", "no_vault", "Never run it yourself", "run the command from step 2 again. Never loop.", "stdout gets the filed request, then the approval"] {
         assert!(text.contains(must), "guide lacks {must}");
     }
-    assert!(text.len() < 3200, "guide grew to {} bytes", text.len());
+    assert!(text.len() <= 3600, "guide grew to {} bytes", text.len());
     // Root help lists every visible subcommand (the template is hand-written).
     let help = String::from_utf8_lossy(&f.run(&["--help"]).stdout).into_owned();
     for cmd in ["run", "ls", "secure", "add", "get", "rm", "policy", "lease", "block", "unblock", "status", "call", "aws", "login",

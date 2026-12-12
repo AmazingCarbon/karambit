@@ -1,5 +1,5 @@
 //! `karambit` CLI. Agent-safe by design: commands an agent needs (`ls`, `run`) never
-//! print values; `get` is human-only and prefers the clipboard.
+//! print secret values directly. Only humans can reveal non-public values with `get`.
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -25,20 +25,21 @@ enum AgentsCmd { Discover }
     help_template = r#"{about-with-newline}
 {usage-heading} {usage}
 
+New here: `karambit init --paper`, then `karambit add NAME`, then `karambit run -e VAR=NAME -- CMD`.
 Agents can use: run, ls, aws PROFILE, call, request, status, lease ls, env check, ref check,
 secure --dry-run, doctor. Agent guide: `karambit help agent`.
 
 Everyday:
   run       Run with injected secrets and redacted output
-  ls        List secret names and access (no values)
+  ls        List secret names and access levels (no values)
   secure    Move a project's .env into the vault (alias: eat)
   add       Add or overwrite a secret (human-only)
-  get       Copy a secret (human-only)
+  get       Copy a value (human-only for non-public values)
   rm        Delete secrets (human-only)
-  mv        Rename a secret or move a folder (human-only)
+  mv        Rename a secret or move a vault folder (human-only)
   policy    Change a secret's access level (relaxing is human-only)
   lease     Grant (human-only), list or revoke temporary agent access
-  yolo      Start (human-only), end or list folder YOLO access
+  yolo      Start (human-only), end or list YOLO access to vault folders
   block     Block agents now: all agent requests refused (human-only)
   unblock   Unblock agents (human-only)
   status    Show vault, helper and caller status
@@ -66,7 +67,7 @@ Setup & recovery:
   keys      Upgrade Secure Enclave keys (human-only)
   backup    Verify or rotate paper backups (human-only)
   recover   Recover using an offline backup identity (human-only)
-  update    Install the latest release, or check for one (human-only)
+  update    Install or check for updates (human-only). Uninstall: `karambit update --help`
   doctor    Probe agent reachability with a synthetic canary
   audit     Show events or verify the audit chain
 
@@ -111,7 +112,8 @@ enum Cmd {
     #[command(name = "unblock", alias = "revive")]
     Revive(AgentTarget),
     /// Call a fixed tool; the credential stays in karambit (e.g. CI build status).
-    #[command(long_about = "Call a fixed tool configured in config.json `tools`. Karambit makes the one allowed request and returns the body; the credential never leaves the daemon.\n\nExamples:\n  karambit call --list\n  karambit call ci-status my-job")]
+    #[command(long_about = "Call a fixed tool configured in config.json `tools`. Karambit makes the one allowed request and returns the body; the credential never leaves the daemon.\n\nExamples:\n  karambit call ci-status my-job")]
+    #[command(after_help = "Example: karambit call --list")]
     Call {
         /// List configured tools and the arguments they take (no credentials).
         #[arg(long, conflicts_with_all = ["tool", "args"])]
@@ -125,31 +127,39 @@ enum Cmd {
     /// Sign in to an SSO portal (human-only).
     #[command(long_about = "Sign in to one portal (human only, one Touch ID): approve the code in your browser. That portal's SSO profiles work until its SSO session ends; other portals are unaffected. PORTAL is optional if you have only one.")]
     Login {
+        /// Portal name (optional if only one portal is configured).
         portal: Option<String>,
         /// Don't open the browser automatically.
         #[arg(long)]
         no_browser: bool,
     },
     /// Sign out of one SSO portal, or all with --all.
-    #[command(long_about = "Sign out of one portal, or all with --all (agents lose access immediately).")]
+    #[command(long_about = "Sign out of one portal or all portals. AWS credentials already issued work until they expire.")]
     Logout {
+        /// Portal name (optional if only one portal is configured or with --all).
         portal: Option<String>,
+        /// Sign out of all portals. Omit to sign out of one portal.
         #[arg(long, conflicts_with = "portal")]
         all: bool,
     },
     /// Check AWS identity using a profile or the configured default.
-    Whoami { profile: Option<String> },
+    Whoami {
+        /// Saved AWS profile name. Omit to use default-profile from config.
+        profile: Option<String>,
+    },
     /// Manage SSO portals and inspect sign-in status.
     Sso { #[command(subcommand)] cmd: SsoCmd },
     #[command(name = "__aws-whoami", hide = true)]
     AwsWhoami { profile: String, context: String, fix: String },
     /// Move a project's .env files into the vault and leave a value-free .env.schema (human-only).
     #[command(alias = "eat", args_conflicts_with_subcommands = true,
-        long_about = "Move a project's plaintext .env files into the vault.\n\nSecrets are stored one by one at the access you choose; the original files are archived whole (Only me + Touch ID) and then deleted. A value-free .env.schema (varlock @env-spec format) takes their place, and package.json dev/start/serve/test/build/preview scripts are prefixed with `karambit run --`, so `npm run dev` keeps working.\n\n`karambit secure rebuild` puts the original files back.\n\nExamples:\n  karambit secure --dry-run\n  karambit secure ~/code/myapp --access agents-touch\n  karambit eat .\n  karambit secure rebuild")]
+        long_about = "Move a project's plaintext .env files into the vault.\n\nKarambit stores each secret at the chosen access level. It archives each original file (Only me + Touch ID) before deleting it and writes a value-free .env.schema in varlock format.\nIt prefixes package.json dev/start/serve/test/build/preview scripts with `karambit run --`.\n\n`karambit secure rebuild` restores the original files.")]
+    #[command(after_help = "Example: karambit secure --dry-run")]
     Secure(secure::SecureArgs),
     /// Ask the user for temporary access (agents); list, approve or deny requests (human-only).
     #[command(args_conflicts_with_subcommands = true,
-        long_about = "Ask the user for temporary access to exact secret names (agents), or list, approve and deny requests (human-only).\n\nNames are exact: no globs, and no free text can be attached. The user sees the secret names, the requesting agent and the limits, and approves with one Touch ID in the Karambit app or with `karambit request approve ID` in a plain terminal. A request expires after 10 minutes. Approval makes a temporary access for your own session; `--wait` blocks until the user answers.\n\nExamples:\n  karambit request stripe/live-key --hours 1 --cwd . --wait\n  karambit request status ID\n  karambit request ls\n  karambit request approve ID")]
+        long_about = "Ask the user for temporary access to exact secret names. Use no globs or free text.\n\nThe user sees the names, agent and limits. They approve with Touch ID in the app or with `karambit request approve ID` in a plain terminal.\nApproval grants temporary access to your session. A pending request expires after 10 minutes.\n\nHuman-only: list, approve or deny pending requests.")]
+    #[command(after_help = "Example: karambit request stripe/live-key --hours 1 --cwd . --wait")]
     Request(RequestArgs),
     /// Manage backend source bindings (human-only). Beta: may change between versions.
     Source { #[command(subcommand)] cmd: source::SourceCmd },
@@ -170,22 +180,24 @@ enum Cmd {
         agent_env: bool,
     },
     /// Create Secure Enclave keys (bio + open) and the vault dir.
+    #[command(after_help = "Example: karambit init --paper")]
     Init {
         /// age recipient (age1...) for offline backup of every secret.
-        #[arg(long)]
+        #[arg(long, value_name = "AGE_RECIPIENT")]
         backup_recipient: Option<String>,
         /// Generate an offline age identity, write it here, and use it as backup recipient.
-        #[arg(long, conflicts_with_all = ["backup_recipient", "paper"])]
+        #[arg(long, conflicts_with_all = ["backup_recipient", "paper"], value_name = "FILE")]
         gen_backup: Option<std::path::PathBuf>,
         /// Generate a backup key and show it ONCE on screen to write on paper. Never touches disk.
         #[arg(long, conflicts_with = "backup_recipient")]
         paper: bool,
     },
     /// Show vault, helper and caller status (no secrets).
+    #[command(after_help = "Example: karambit status")]
     Status,
     /// Add or overwrite a secret from hidden input or stdin.
-    #[command(long_about = "Add or overwrite a secret. Value is read from TTY (hidden) or stdin — never argv.")]
-    #[command(long_about = "Add or overwrite a secret. The value is read from a hidden prompt or stdin, never from the command line.\n\nAccess levels (same as the app):\n  agents        Agents · no prompt: you and agents use it freely\n  agents-touch  Agents · Touch ID: each use needs Touch ID, or temporary access (`karambit lease grant`)\n  me-touch      Only me · Touch ID: agents are refused\n  public        Not a secret (email, URL, id): agents may read it, never redacted\n\nExamples:\n  karambit add stripe/live-key --access me-touch\n  echo \"$TOKEN\" | karambit add ci/token --access agents")]
+    #[command(long_about = "Add or overwrite a secret. The value is read from a hidden prompt or stdin, never from the command line.\n\nAccess levels (same as the app):\n  agents        Agents · no prompt: you and agents use it freely\n  agents-touch  Agents · Touch ID: each use needs Touch ID, or temporary access (`karambit lease grant`)\n  me-touch      Only me · Touch ID: agents are refused\n  public        Not a secret (email, URL, id): agents may read it, never redacted\n\nExamples:\n  echo \"$TOKEN\" | karambit add ci/token --access agents")]
+    #[command(after_help = "Example: karambit add stripe/live-key --access me-touch")]
     Add {
         /// Secret name, `namespace/name` (e.g. stripe/live-key).
         name: String,
@@ -202,35 +214,37 @@ enum Cmd {
         #[arg(short, long)]
         force: bool,
     },
-    /// List secret names + policy (no values, no prompt).
+    /// List secret names and access levels (no values, no prompt).
     #[command(name = "ls")]
+    #[command(after_help = "Example: karambit ls --brief")]
     List {
         /// Glob filter, e.g. 'stripe/*' (quote it so the shell doesn't expand it).
         pattern: Option<String>,
-        /// Short output for agents: `name<TAB>access`, plus one `<TAB>lease <who> <left>` field per active lease; with --json, [{name,access,lease?,leases?}].
+        /// Short output for agents: `name<TAB>access`, plus `<TAB>lease <who> <left>` for each active grant of temporary access. With --json: [{name,access,lease?,leases?}].
         #[arg(long)]
         brief: bool,
     },
     /// Run with injected secrets and redacted output.
-    #[command(long_about = "Run a command with secrets injected into its environment; any secret value in its output is replaced by [REDACTED:name].\nThis is how agents use secrets: they never see the value.\n\nExamples:\n  karambit run -e STRIPE_KEY=stripe/live-key -- ./deploy.sh\n  karambit run -e stripe/live-key -- ./deploy.sh      # VAR becomes STRIPE_LIVE_KEY\n  karambit run -- npm test                           # uses ./.karambit.env\n\nIf karambit refuses or fails before the command starts, it exits 125 and says why and what to do next (--json for a machine-readable reason). Other exit codes are the command's own, but a command can also exit 125: use --status-fd when you must know which.")]
+    #[command(long_about = "Run a command with secrets in its environment.\nKarambit replaces exact matches of known values of 4 bytes or more in child stdout and stderr with [REDACTED:name]. It also matches overlapping 16-byte fragments of values of 32 bytes or more.\nKnown values are resolved non-public vault values, backend values marked for redaction, and AWS credentials and endpoint tokens handled by Karambit.\n\nIf Karambit stops before CMD starts, it exits 125. Use --json for the reason and next step.\nCMD can also exit 125. Use --status-fd to tell which.")]
+    #[command(after_help = "Example: karambit run -e DATABASE_URL=dev/db -- npm test")]
     Run {
         /// VAR=ns/name, or bare ns/name (VAR derived: ns/name -> NS_NAME). Repeatable.
-        #[arg(short = 'e', long = "env")]
+        #[arg(short = 'e', long = "env", value_name = "VAR=NAME")]
         env: Vec<String>,
         /// Also inject a saved AWS profile (AWS_ACCESS_KEY_ID, ...).
-        #[arg(long)]
+        #[arg(long, value_name = "PROFILE")]
         aws: Option<String>,
         /// Profile: VAR=ref lines, or a .env.schema (default ./.karambit.env, else ./.env.schema, when no -e given).
-        #[arg(long)]
+        #[arg(long, value_name = "FILE")]
         env_file: Option<std::path::PathBuf>,
-        /// Do not redact child stdout/stderr (child inherits the terminal directly).
+        /// Pass child stdout and stderr through without redaction (human-only).
         #[arg(long)]
         no_redact: bool,
         /// Experimental: run inside a macOS sandbox that blocks network and most files (fails closed).
         #[arg(long)]
         jail: bool,
         /// With --jail: allow TCP to this localhost host:port.
-        #[arg(long, requires = "jail")]
+        #[arg(long, requires = "jail", value_name = "HOST:PORT")]
         allow_host: Vec<String>,
         /// Write one JSON status line to this open file descriptor (3 or higher) when karambit
         /// is done: {"v":1,"started":true,"exit":N} or {"v":1,"started":false,"error":{...}}.
@@ -241,8 +255,9 @@ enum Cmd {
         #[arg(last = true, required = true, value_name = "COMMAND")]
         command: Vec<String>,
     },
-    /// Copy a secret; use --stdout to print (human-only).
-    #[command(long_about = "Human-only: copy value to clipboard (auto-clears), or print with --stdout.")]
+    /// Copy a value or print it with --stdout. Revealing a non-public value is human-only.
+    #[command(long_about = "Copy a value to the clipboard (auto-clears) or print it with --stdout. Agents can read public values. Revealing a non-public value is human-only.")]
+    #[command(after_help = "Example: karambit get stripe/live-key")]
     Get {
         /// Secret name, e.g. stripe/live-key.
         name: String,
@@ -250,8 +265,9 @@ enum Cmd {
         #[arg(long)]
         stdout: bool,
     },
-    /// Show effective rules with `policy show`, or change secret access (glob ok: 'dev/*').
-    #[command(long_about = "Change access for secrets (globs ok: 'dev/*'), or inspect rules with `policy show`.\nRelaxing access (fewer prompts, agents allowed, public) is human-only and needs Touch ID; tightening is always allowed.\n\nExamples:\n  karambit policy 'dev/*' --access agents\n  karambit policy stripe/live-key --access me-touch\n  karambit policy show")]
+    /// Show effective rules with `policy show`, or change the access level (glob ok: 'dev/*').
+    #[command(long_about = "Change the access level for secrets (globs ok: 'dev/*'), or inspect rules with `policy show`.\nRelaxing the access level (fewer prompts, agents allowed, public) is human-only and needs Touch ID; tightening is always allowed.\n\nExamples:\n  karambit policy 'dev/*' --access agents\n  karambit policy stripe/live-key --access me-touch")]
+    #[command(after_help = "Example: karambit policy show")]
     Policy {
         #[command(subcommand)]
         cmd: Option<PolicyCmd>,
@@ -275,12 +291,12 @@ enum Cmd {
         #[command(subcommand)]
         cmd: EnvCmd,
     },
-    /// Rename a secret, or move a folder (both ending in /). Keeps value and access; asks for Touch ID.
+    /// Rename a secret or move a vault folder (use / at the end of both folder names). Keeps the value and access level. Requires Touch ID.
     #[command(alias = "rename")]
     Mv {
-        /// Current name, e.g. stripe/key, or a folder, e.g. stripe/.
+        /// Current name, e.g. stripe/key, or a vault folder, e.g. stripe/.
         from: String,
-        /// New name, e.g. payments/stripe-key, or a folder, e.g. payments/.
+        /// New name, e.g. payments/stripe-key, or a vault folder, e.g. payments/.
         to: String,
     },
     /// Delete secrets (glob ok).
@@ -290,7 +306,13 @@ enum Cmd {
     },
     /// Show config or set a key, including default-profile.
     #[command(long_about = "Show config or set KEY VALUE. Keys include default-profile, default-tier, clip-seconds, backup-recipient, agent-process-names, agent-env-markers, allow-env, human-lease-hours, audit-full-argv and allow-ssh-human. default-profile must name a saved AWS profile; none clears it.")]
-    Config { key: Option<String>, value: Option<String> },
+    #[command(after_help = "Example: karambit config\nExample: karambit config clip-seconds 30  # seconds")]
+    Config {
+        /// Config key to set with VALUE. Omit both to show all config.
+        key: Option<String>,
+        /// New value for KEY. Omit both to show all config.
+        value: Option<String>,
+    },
     /// Show recent audit events, or verify the hash chain.
     Audit {
         /// How many recent events to show.
@@ -303,27 +325,30 @@ enum Cmd {
         #[arg(long)]
         secret: Option<String>,
     },
-    /// Grant, list or revoke time-limited agent access.
-    #[command(long_about = "Let agents use Touch ID secrets without a prompt for a set time.")]
+    /// Grant, list or revoke temporary access for agents.
+    #[command(long_about = "Give agents temporary access to Touch ID secrets without a prompt.")]
     Lease {
         #[command(subcommand)]
         cmd: LeaseCmd,
     },
-    /// Start, end or list RAM-only folder YOLO access.
+    /// Start, end or list RAM-only YOLO access to vault folders.
     Yolo {
         #[command(subcommand)]
         cmd: YoloCmd,
     },
     /// Recover secrets using your offline backup identity.
-    #[command(long_about = "Recovery: move dead SE keys aside, create new ones, rewrap all secrets from the offline backup identity. Omit FILE to type the paper key. Refuses, changing nothing, unless the key opens every secret; --accept-loss NAME[,NAME] gives up exactly the secrets it lists as unrecoverable. An interrupted recovery is finished by running it again.")]
+    #[command(long_about = "Recovery: move dead SE keys aside, create new ones, rewrap all secrets from the offline backup identity. Omit IDENTITY_FILE to type the paper key. Refuses, changing nothing, unless the key opens every secret; --accept-loss NAME[,NAME] gives up exactly the secrets it lists as unrecoverable. An interrupted recovery is finished by running it again.")]
+    #[command(after_help = "Example: karambit recover")]
     Recover {
+        /// Read the offline age identity from this file. Omit to type your paper backup key.
         identity_file: Option<std::path::PathBuf>,
         /// Unrecoverable secrets to give up (must match the refused list exactly).
-        #[arg(long, value_delimiter = ',')]
+        #[arg(long, value_name = "NAME[,NAME]", value_delimiter = ',')]
         accept_loss: Vec<String>,
     },
     /// Install the latest release, or check for one (human-only).
-    #[command(long_about = "Install the latest Karambit release from GitHub (human-only). It checks the SHA-256 of the download, checks the build provenance with `gh` when gh is installed and signed in, and checks the signatures. Then the installed version asks for Touch ID to trust the new binaries before it replaces them. The update stops the daemon, which ends active temporary access.\nThere is no automatic update and no background check: only this command contacts GitHub.\n\nExamples:\n  karambit update --check\n  karambit update\n  karambit update --version 0.2.0")]
+    #[command(long_about = "Install the latest Karambit release from GitHub (human-only). It checks the SHA-256 of the download, checks the build provenance with `gh` when gh is installed and signed in, and checks the signatures. Then the installed version asks for Touch ID to trust the new binaries before it replaces them. The update stops the daemon, which ends active temporary access.\nThere is no automatic update and no background check: only this command contacts GitHub.\nUninstall and keep the vault: curl -fsSL https://karambit.carbonx1.in/install.sh | sh -s -- --uninstall\n\nExamples:\n  karambit update\n  karambit update --version 0.2.0")]
+    #[command(after_help = "Example: karambit update --check")]
     Update(update::UpdateArgs),
     /// Trust or stage Secure Enclave helper binaries.
     #[command(long_about = "Trust the currently installed SE helper binaries (after a rebuild/reinstall).")]
@@ -349,7 +374,7 @@ enum Cmd {
     },
     /// Run with an AWS profile, or manage saved profiles.
     #[command(long_about = "AWS credential profiles: paste the console's `export AWS_...` block once, then agents run commands with it via `karambit aws PROFILE -- aws ...`.")]
-    #[command(disable_help_subcommand = true, override_usage = "karambit aws [OPTIONS] <PROFILE> [--region REGION] -- <COMMAND>...\n       karambit aws <add|ls|show|rm> [OPTIONS]", after_help = "Profile names add, ls, show and rm are reserved.\nExample: karambit aws app-staging -- aws s3 ls")]
+    #[command(disable_help_subcommand = true, override_usage = "karambit aws [OPTIONS] <PROFILE> [--region REGION] -- <COMMAND>...\n       karambit aws <add|ls|show|rm> [OPTIONS]", after_help = "Profile names add, ls, show and rm are reserved.\nExample: karambit aws app-staging -- aws sts get-caller-identity")]
     Aws {
         #[command(subcommand)]
         cmd: AwsCmd,
@@ -360,25 +385,32 @@ enum Cmd {
 enum AwsCmd {
     /// Import every account/role from a signed-in portal (one Touch ID).
     Import {
+        /// Signed-in SSO portal to import from (required).
         #[arg(long)]
         portal: String,
         /// Access level for every imported profile: agents | agents-touch | me-touch.
         #[arg(long, value_parser = parse_access, default_value = "me-touch")]
         access: (Tier, bool),
-        #[arg(long)]
+        /// Keep matching profile names or account-name/role pairs. Default: include all.
+        #[arg(long, value_name = "GLOB")]
         include: Vec<String>,
-        #[arg(long)]
+        /// Skip matching profile names or account-name/role pairs. Default: exclude none.
+        #[arg(long, value_name = "GLOB")]
         exclude: Vec<String>,
+        /// Set the default AWS region for imported profiles. Omit to leave it unset.
         #[arg(long)]
         region: Option<String>,
+        /// Preview the profiles without importing. Omit to allow import after confirmation.
         #[arg(long)]
         dry_run: bool,
+        /// Skip confirmation before import. Without this, import requires an interactive yes.
         #[arg(long)]
         yes: bool,
     },
     /// Save pasted AWS credentials, or an SSO account and role.
     #[command(long_about = "Save a profile from pasted export AWS_... lines or stdin. With --sso, save an IAM Identity Center account and role instead of keys.")]
     Add {
+        /// Name to save the AWS profile under.
         profile: String,
         /// Default region, if the pasted block has none (e.g. us-east-2).
         #[arg(long)]
@@ -415,7 +447,9 @@ enum AwsCmd {
     /// Turn session minting on or off for a saved long-term key (human only, Touch ID).
     #[command(long_about = "With on, runs of this profile get a one-hour STS session minted by the daemon instead of the key itself, so the program never holds the long-lived key. Needs an IAM-user key (AKIA...) allowed to call sts:GetSessionToken. Turning it off hands the key to runs again, so it asks for Touch ID.")]
     SessionMint {
+        /// Saved long-term AWS profile to change.
         profile: String,
+        /// Turn session minting on or off.
         #[arg(value_parser = ["on", "off"])]
         state: String,
     },
@@ -423,12 +457,18 @@ enum AwsCmd {
     #[command(name = "ls")]
     List,
     /// Show key type, region and masked key id for a profile.
-    Show { profile: String },
+    Show {
+        /// Saved AWS profile to inspect.
+        profile: String,
+    },
     /// Run with a profile: karambit aws PROFILE -- COMMAND...
     #[command(external_subcommand)]
     Profile(Vec<String>),
     /// Delete a profile.
-    Rm { profile: String },
+    Rm {
+        /// Saved AWS profile to delete.
+        profile: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -449,8 +489,10 @@ enum SsoCmd {
 enum PortalCmd {
     /// Add a named SSO access portal.
     Add {
+        /// Name to save the SSO portal under.
         name: String,
-        #[arg(long)]
+        /// IAM Identity Center access portal URL (required).
+        #[arg(long, value_name = "URL")]
         start_url: String,
         /// IAM Identity Center region (where the portal lives), e.g. us-west-2.
         #[arg(long)]
@@ -458,22 +500,32 @@ enum PortalCmd {
     },
     /// Remove and sign out a portal; keep its saved profiles.
     #[command(alias = "remove")]
-    Rm { name: String },
+    Rm {
+        /// Saved SSO portal to remove.
+        name: String,
+    },
     #[command(about = "Limit sign-in duration (90m, 8h, 2d or none).", long_about = "Sign a portal out this long after each sign-in, even if AWS would keep renewing it. Applies to the current sign-in too. Lengthening or removing the limit asks for Touch ID.")]
     /// Sign a portal out this long after each sign-in, even if AWS would keep renewing
     /// it: 90m, 8h, 2d, or `none` (as long as AWS allows). Applies to the current
     /// sign-in too. It can only end sign-ins sooner than IAM Identity Center would.
     /// Lengthening or removing it asks for Touch ID.
-    Limit { name: String, limit: String },
+    Limit {
+        /// Saved SSO portal to limit.
+        name: String,
+        /// Sign-in limit, e.g. 90m, 8h, 2d or none for the AWS limit.
+        limit: String,
+    },
 }
 
 #[derive(Subcommand)]
 enum HelperCmd {
     /// Pin current helpers or stage replacements (human-only).
     Pin {
-        #[arg(long, requires = "stage_helper")]
+        /// Replacement daemon path. Omit both stage flags to pin installed binaries.
+        #[arg(long, requires = "stage_helper", value_name = "PATH")]
         stage_daemon: Option<std::path::PathBuf>,
-        #[arg(long, requires = "stage_daemon")]
+        /// Replacement Secure Enclave helper path. Omit both stage flags to pin installed binaries.
+        #[arg(long, requires = "stage_daemon", value_name = "PATH")]
         stage_helper: Option<std::path::PathBuf>,
     },
 }
@@ -496,17 +548,27 @@ enum DaemonCmd {
 
 #[derive(Subcommand)]
 enum YoloCmd {
-    /// Let an agent use all non-public keys below FOLDER, including keys added later.
+    /// Let an agent use all non-public secrets in a vault folder, including secrets added later.
+    #[command(after_help = "Example: karambit yolo start stripe --to claude --hours 2")]
     Start {
+        /// Vault folder to open for YOLO access.
         folder: String,
-        #[arg(long)]
+        /// Agent kind (e.g. claude), session:ID, or any. Required.
+        #[arg(long, value_name = "AGENT")]
         to: String,
-        /// Duration in hours, at most 168 (7 days). Requires one Touch ID.
+        /// Required duration in hours (max 168). Requires one Touch ID.
         #[arg(long)]
         hours: f64,
     },
-    /// End all YOLO access on FOLDER, or only the selected grantee's.
-    End { folder: String, #[arg(long)] to: Option<String> },
+    /// End YOLO access to a vault folder.
+    #[command(after_help = "Example: karambit yolo end stripe --to claude")]
+    End {
+        /// Vault folder to end YOLO access to.
+        folder: String,
+        /// End access for an agent kind, session:ID, or the grant to any agent. Default: all grants.
+        #[arg(long, value_name = "AGENT")]
+        to: Option<String>,
+    },
     /// List active YOLO access. Use --json for machine-readable output.
     #[command(name = "ls", alias = "list")]
     List,
@@ -521,19 +583,19 @@ struct RequestArgs {
     /// Hours until the access expires (max 168). Fractions ok.
     #[arg(long, default_value_t = 3.0)]
     hours: f64,
-    /// Only when your working directory is under this path.
-    #[arg(long)]
+    /// Limit access to this working folder and its subfolders. Default: any working folder.
+    #[arg(long, value_name = "DIR")]
     cwd: Option<String>,
     /// Only these programs (same rules as `lease grant --cmd`).
-    #[arg(long = "cmd", value_delimiter = ',')]
+    #[arg(long = "cmd", value_name = "PROGRAMS", value_delimiter = ',')]
     only: Vec<String>,
     /// With an interpreter --cmd: only these script files.
     #[arg(long, value_delimiter = ',')]
     script: Vec<String>,
-    /// End after this many uses.
-    #[arg(long, alias = "max-uses")]
+    /// End temporary access after N uses. Default: no use limit.
+    #[arg(long = "max-uses", alias = "uses", value_name = "N")]
     uses: Option<u32>,
-    /// Wait until the user approves or denies, or the request expires. With --json, stdout carries two JSON documents: the filed request, then the result.
+    /// Wait for a decision or expiry. With --json, stdout gets the filed request, then the approval if approved. stderr gets errors.
     #[arg(long)]
     wait: bool,
 }
@@ -541,64 +603,81 @@ struct RequestArgs {
 #[derive(Subcommand)]
 enum RequestCmd {
     /// Show the state of your request.
-    Status { id: String },
+    #[command(after_help = "Example: karambit request status a1b2c3d4e5f6")]
+    Status {
+        /// ID printed when the request was filed.
+        id: String,
+    },
     /// Withdraw your pending request.
-    Cancel { id: String },
+    Cancel {
+        /// ID printed when the request was filed.
+        id: String,
+    },
     /// List pending requests (human-only).
     #[command(name = "ls", alias = "list")]
     List,
     /// Approve a request with Touch ID (human-only).
-    Approve { id: String },
+    #[command(after_help = "Example: karambit request approve a1b2c3d4e5f6")]
+    Approve {
+        /// ID printed when the request was filed.
+        id: String,
+    },
     /// Deny a request (human-only).
-    Deny { id: String },
+    Deny {
+        /// ID printed when the request was filed.
+        id: String,
+    },
 }
 
 #[derive(Subcommand)]
 enum LeaseCmd {
-    /// Grant temporary access with Touch ID (human-only, globs ok, a whole folder, or a whole SSO portal).
-    #[command(long_about = "Let agents use Agents · Touch ID secrets without a prompt for a while (human-only, one Touch ID). With --folder, one grant covers every secret in a folder. With --portal, one grant covers every profile of a signed-in AWS SSO portal.\n\nExamples:\n  karambit lease grant stripe/live-key --to claude --hours 2 --cwd ~/code/myapp\n  karambit lease grant stripe/live-key --to claude --hours 2 --cwd ~/code/api --cwd ~/code/web\n  karambit lease grant --folder deploy --to claude --hours 2 --cwd ~/code/myapp\n  karambit lease grant --portal main --to claude --hours 2 --cwd ~/code/myapp\n  karambit lease grant --portal main --account 111111111111 --to claude --hours 2")]
+    /// Grant temporary access with Touch ID (human-only, globs ok, a whole vault folder, or a whole SSO portal).
+    #[command(long_about = "Grant temporary access to Agents · Touch ID secrets (human-only, one Touch ID).\nUse --folder for a vault folder or --portal for the profiles of a signed-in AWS SSO portal.\n\nOther examples:\n  karambit lease grant --folder deploy --to claude --hours 2 --cwd .\n  karambit lease grant --portal main --account 111111111111 --to claude --hours 2")]
+    #[command(after_help = "Example: karambit lease grant stripe/live-key --to claude --hours 2 --cwd .")]
     Grant {
         /// Secret names or globs.
         patterns: Vec<String>,
         /// Every profile of this signed-in AWS SSO portal (except Public ones), instead of names. A snapshot: profiles added later are not included.
         #[arg(long, conflicts_with = "patterns")]
         portal: Option<String>,
-        /// With --portal: only the profiles in these AWS account ids (repeat the option, or separate with commas).
+        /// With --portal, limit to these AWS account IDs. Repeat or separate IDs with commas.
         #[arg(long = "account", value_name = "ID", value_delimiter = ',', requires = "portal", conflicts_with = "folder")]
         accounts: Vec<String>,
-        /// Every secret in this folder (except Public ones), instead of names: the daemon makes the list and you see it before Touch ID. A snapshot: secrets added later are not included.
+        /// Every secret in this vault folder (except Public ones), instead of names: the daemon makes the list and you see it before Touch ID. A snapshot: secrets added later are not included.
         #[arg(long, conflicts_with_all = ["patterns", "portal"])]
         folder: Option<String>,
         /// Hours until it expires (max 168). Fractions ok: 0.5 = 30 min.
         #[arg(long, default_value_t = 3.0)]
         hours: f64,
-        /// Who may use it: any | pi | claude | codex | ... | session:pid:<n>@<start> | <pid>
-        #[arg(long, default_value = "any")]
+        /// Who may use it: any, an agent kind (e.g. claude), or a session ID.
+        #[arg(long, default_value = "any", value_name = "AGENT")]
         to: String,
-        /// Only when the agent's working directory is under this path. Repeat the option for several folders (at most 8): the agent must be under one of them.
-        #[arg(long)]
+        /// Limit access to these working folders and their subfolders. Repeat up to 8 times. Default: any working folder.
+        #[arg(long, value_name = "DIR")]
         cwd: Vec<String>,
         /// Pin these programs (comma-separated absolute paths or unambiguous names). Shells are refused;
         /// interpreters (node, python, ...) need --script.
-        #[arg(long, value_delimiter = ',')]
+        #[arg(long, value_name = "PROGRAMS", value_delimiter = ',')]
         cmd: Vec<String>,
         /// With an interpreter --cmd: only these script files (comma-separated). A launch must be
         /// `<interpreter> <script>` with no -e/-c/-m style flags; the file's hash is pinned.
         #[arg(long, value_delimiter = ',')]
         script: Vec<String>,
-        /// End after this many uses.
-        #[arg(long)]
+        /// End temporary access after N uses. Default: no use limit.
+        #[arg(long, alias = "uses", value_name = "N")]
         max_uses: Option<u32>,
     },
     /// Show active temporary access.
     #[command(name = "ls")]
+    #[command(after_help = "Example: karambit lease ls")]
     List,
     /// End temporary access now (glob ok; anyone may revoke).
+    #[command(after_help = "Example: karambit lease revoke stripe/live-key")]
     Revoke {
         /// Secret names or globs.
         patterns: Vec<String>,
-        /// End only this agent's lease (pi, claude, any, session:ID). Default: all.
-        #[arg(long)]
+        /// End temporary access for this agent kind, session:ID, or the grant to any agent. Default: all grants.
+        #[arg(long, value_name = "AGENT")]
         to: Option<String>,
     },
 }
@@ -1100,9 +1179,12 @@ fn read_paper_key(title: &str) -> Result<age::x25519::Identity> {
 enum PolicyCmd {
     /// Show what policy rules decide for one action (rules can only tighten access).
     Explain {
+        /// Policy action to simulate, e.g. run or call.
         action: String,
+        /// Secret name, tool name or egress destination for the action.
         subject: String,
-        #[arg(long = "as")]
+        /// Simulate agent:KIND (e.g. agent:claude). Default: simulate a human.
+        #[arg(long = "as", value_name = "CALLER")]
         as_who: Option<String>,
         /// Read the policy from this JSON file (a config.json or a bare {rules,tags}); no vault needed.
         #[arg(long)]
@@ -1110,6 +1192,7 @@ enum PolicyCmd {
     },
     /// Run a JSON array of action/subject/as/expected cases offline.
     Test {
+        /// JSON file with policy test cases.
         file: std::path::PathBuf,
         /// Read the policy from this JSON file (a config.json or a bare {rules,tags}); no vault needed.
         #[arg(long)]
@@ -1128,13 +1211,18 @@ enum PolicyCmd {
 #[derive(clap::Subcommand, Debug)]
 enum ProfileCmd {
     /// Trust the exact canonical path and SHA-256 (human only).
-    Trust { #[arg(default_value = ".karambit.env")] path: std::path::PathBuf },
+    Trust {
+        /// Env profile file to trust.
+        #[arg(default_value = ".karambit.env")]
+        path: std::path::PathBuf,
+    },
 }
 
 #[derive(clap::Subcommand, Debug)]
 enum EnvCmd {
     /// Check schema and reference metadata; remote existence/types remain unverified.
     Check {
+        /// Env profile or schema file to check.
         #[arg(default_value = ".karambit.env")]
         file: std::path::PathBuf,
         /// Syntax and schema only: local refs are reported 'unverified' instead of looked up in the vault.
@@ -2420,33 +2508,46 @@ fn main() -> ExitCode {
 
 /// Agent-usable commands, as listed at the top of `--help` (tested against the fence).
 const AGENT_COMMANDS: &[(&str, &str)] = &[
-    ("karambit ls --brief", "names and access levels (no values)"),
-    ("karambit run -e VAR=ns/name -- CMD...", "run CMD with a secret in $VAR"),
     ("karambit run -- CMD...", "secrets from ./.karambit.env or ./.env.schema"),
     ("karambit aws PROFILE -- aws ...", "AWS (profiles: karambit aws ls)"),
-    ("karambit request NAME... --wait", "ask the user for temporary access"),
     ("karambit call --list", "fixed tools; the credential stays in karambit"),
     ("karambit status", "are you detected as an agent? blocked?"),
 ];
 
 /// `karambit help agent`: everything an agent needs, generated from the code tables.
 fn agent_guide() -> String {
-    let mut s = String::from("karambit agent guide v1\n\
-`karambit run` injects secrets into CMD and redacts its output as [REDACTED:name].\n\
-\nUse:\n");
+    let mut s = String::from(r#"karambit agent guide v1
+A program you start with `karambit run` gets secrets in its environment. In its stdout and
+stderr, karambit replaces matches of known non-public vault values of 4 bytes or more with
+[REDACTED:name].
+
+Do this:
+  1. karambit ls --brief                    names and access levels (no values)
+  2. karambit run -e VAR=ns/name -- CMD...  run CMD with the secret in $VAR
+  3. Refused? Read `next`. If it gives a `karambit request ... --wait` command, run it once.
+     After the user approves, run the command from step 2 again. Never loop.
+
+Also:
+"#);
     let w = AGENT_COMMANDS.iter().map(|(c, _)| c.len()).max().unwrap_or(0);
     for (c, what) in AGENT_COMMANDS { s.push_str(&format!("  {c:<w$}  {what}\n")); }
-    s.push_str("\nAccess (ls): public, agents = use now; agents-touch = needs temporary access from the user;\n\
-me-touch = only with temporary access. Ask for it: karambit request (the user approves).\n\
-Never print, encode, copy or send a secret value. get, add, rm, mv, lease grant, yolo start,\n\
-request approve, block, unblock and relaxing policy are human-only.\n\n\
-Before CMD starts, refusals exit 125. On stderr with --json or\n\
-KARAMBIT_FORMAT=json: {\"error\":{code,next,retry,actor,ask_user?,request_argv?,blockers?}}.\n\
-retry: no = change something first; once = one more try; after_user = wait for the user.\n\
-ask_user.shell is for the user to review and run. Never run it yourself. Never loop.\n\
-Run request_argv to ask for access.\n\
-CMD can exit 125 too. Check with: karambit run --status-fd 3 ... 3>&1 1>&2\n\
-(stdout: {\"v\":1,\"started\":true,\"exit\":N} or started:false + error).\n\nCodes:\n");
+    s.push_str(r#"
+Access levels (ls): public, agents = use now; agents-touch, me-touch = ask with `karambit request`.
+Never print, encode, copy or send a secret value. Human-only: get of a non-public value, add,
+rm, mv, lease grant, yolo start, request approve, block, unblock, --no-redact, relaxing policy.
+
+Refused or failed before CMD started: exit 125, reason on stderr. With --json (or
+KARAMBIT_FORMAT=json): {"error":{code,next,retry,actor,ask_user?,request_argv?,blockers?}}.
+retry: no = change something first; once = one more try; after_user = wait for the user.
+request_argv is the request command as a list. ask_user.shell is for the user to review and
+run. Never run it yourself.
+request --wait --json: stdout gets the filed request, then the approval. A denial or an expiry
+is a JSON error on stderr, exit 125.
+CMD can exit 125 too. To be sure: karambit run --status-fd 3 ... 3>&1 1>&2
+(stdout is then one line: {"v":1,"started":true,"exit":N} or started:false + error).
+
+Codes:
+"#);
     let w = explain::Code::ALL.iter().map(|c| c.as_str().len()).max().unwrap_or(0);
     for c in explain::Code::ALL {
         let (what, todo) = c.help();
@@ -2495,7 +2596,7 @@ mod tests {
         assert!(Cli::try_parse_from(["karambit", "request", "ls", "--json"]).unwrap().json);
         assert!(Cli::try_parse_from(["karambit", "request", "ls", "--hours", "2"]).is_err());
         let guide = agent_guide();
-        assert!(guide.len() < 3200, "{}", guide.len());
+        assert!(guide.len() <= 3600, "{}", guide.len());
         for needle in ["karambit request", "request_denied", "request_expired"] { assert!(guide.contains(needle), "guide lacks {needle}"); }
     }
 
@@ -2885,7 +2986,7 @@ mod tests {
         let concrete = |c: &str| c.replace("VAR=ns/name", "X=a/b").replace("CMD...", "true").replace("PROFILE", "p")
             .replace("aws ...", "true").split_whitespace().skip(1).map(str::to_owned).collect::<Vec<_>>();
         let mut cases: Vec<Vec<String>> = AGENT_COMMANDS.iter().map(|(c, _)| concrete(c)).collect();
-        for c in [&["lease", "ls"][..], &["env", "check"], &["ref", "check", "a/b"], &["secure", "--dry-run"], &["doctor"], &["call", "t", "j"]] {
+        for c in [&["ls", "--brief"][..], &["run", "-e", "X=a/b", "--", "true"], &["lease", "ls"], &["env", "check"], &["ref", "check", "a/b"], &["secure", "--dry-run"], &["doctor"], &["call", "t", "j"]] {
             cases.push(c.iter().map(|s| s.to_string()).collect());
         }
         for args in cases {
