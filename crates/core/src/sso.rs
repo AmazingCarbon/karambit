@@ -1,6 +1,6 @@
 //! AWS IAM Identity Center (SSO) for agent runs.
 //!
-//! - `karambit aws sso login` (human, one Touch ID) runs the OIDC device-code flow and
+//! - `karambit login` (human, one Touch ID) runs the OIDC device-code flow and
 //!   hands the token to the daemon. The token lives only in daemon RAM: never on disk,
 //!   never in ~/.aws, never in a child's environment.
 //! - An SSO profile is a normal vault entry `aws/<name>` whose value is
@@ -291,7 +291,7 @@ impl std::fmt::Display for SessionEnded {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "AWS SSO sign-in for portal {} has ended ({}): sign in again from the Karambit app, or run `karambit aws sso login {}`",
+            "AWS SSO sign-in for portal {} has ended ({}): sign in again from the Karambit app, or run `karambit login {}`",
             self.portal, self.why, self.portal
         )
     }

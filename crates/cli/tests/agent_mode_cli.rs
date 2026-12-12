@@ -1,6 +1,5 @@
 //! Agent-mode CLI contract: exit 125 before launch, JSON errors, --status-fd, `help agent`,
-//! `ls --brief`, generated help. Synthetic vault only; every case fails or finishes before
-//! a daemon request, so no daemon, helper, Touch ID or network is used.
+//! `ls --brief`, generated help. All cases use scratch homes and synthetic vault data.
 use std::{os::unix::process::CommandExt, path::PathBuf, process::{Command, Output}};
 
 struct Fixture(PathBuf);
@@ -43,6 +42,12 @@ impl Fixture {
         use std::{io::Read, os::fd::FromRawFd};
         unsafe { std::fs::File::from_raw_fd(r) }.read_to_string(&mut line).unwrap();
         (out, line)
+    }
+    // Ignore real ancestors so the test can select the caller with environment markers.
+    fn use_env_caller(&self) {
+        let mut cfg = karambit_core::Config::default();
+        cfg.removed_defaults = std::mem::take(&mut cfg.agent_process_names);
+        std::fs::write(self.0.join("vault/config.json"), serde_json::to_string(&cfg).unwrap()).unwrap();
     }
     fn daemon_untouched(&self) {
         assert!(!self.0.join("vault/run").exists(), "a daemon was started");
@@ -141,7 +146,7 @@ fn help_agent_and_root_help() {
     assert!(guide.status.success());
     let text = String::from_utf8_lossy(&guide.stdout);
     assert!(text.starts_with("karambit agent guide v1"));
-    for must in ["exit 125", "retry", "ask_user", "--status-fd", "needs_lease", "Never run it yourself"] {
+    for must in ["exit 125", "retry", "ask_user", "--status-fd", "needs_lease", "no_vault", "Never run it yourself"] {
         assert!(text.contains(must), "guide lacks {must}");
     }
     assert!(text.len() < 3200, "guide grew to {} bytes", text.len());
@@ -171,5 +176,92 @@ fn call_list_shows_no_credentials() {
     assert_eq!(v[0]["args"], serde_json::json!(["JOB"]));
     assert!(!text.contains("credential"), "{text}");
     assert_eq!(String::from_utf8_lossy(&f.run(&["call", "--list"]).stdout), "ci-status\tci.example.com\tJOB\n");
+    f.daemon_untouched();
+}
+
+#[test]
+fn no_vault_classifies_existing_failures_and_status_still_works() {
+    let f = Fixture::new("no-vault");
+    std::fs::remove_dir_all(f.0.join("vault/keys")).unwrap();
+    f.use_env_caller();
+    let agent_next = "ask the user to run `karambit init --paper` in a plain terminal (Touch ID), then try again";
+    for (args, exit) in [
+        (&["ls"][..], 1),
+        (&["get", "dev/db"], 1),
+        (&["request", "dev/db"], 1),
+        (&["aws", "ls"], 1),
+        (&["run", "--aws", "demo", "--", "true"], 125),
+        (&["aws", "demo", "--", "true"], 125),
+    ] {
+        let out = f.cmd(args).env("CODEX_SANDBOX", "1").env("KARAMBIT_FORMAT", "json").output().unwrap();
+        assert_eq!(out.status.code(), Some(exit), "{args:?}");
+        let error = err_json(&out);
+        assert_eq!((error["v"].as_u64(), error["code"].as_str()), (Some(1), Some("no_vault")));
+        assert_eq!(error["retry"], "after_user");
+        assert_eq!(error["actor"], "user");
+        assert_eq!(error["next"], agent_next);
+    }
+    let out = f.run(&["ls"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&out.stderr), format!(
+        "karambit: vault not initialized at {}\n  next: run `karambit init --paper`\n", f.0.join("vault").display()));
+    let out = f.cmd(&["status"]).env("CODEX_SANDBOX", "1").output().unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains(&format!("next: {agent_next}")));
+
+    // An already secured project can be previewed without reading vault metadata.
+    std::fs::write(f.0.join("work/.env.schema"), "").unwrap();
+    let out = f.cmd(&["secure", "--dry-run"]).env("CODEX_SANDBOX", "1").output().unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("already secured"));
+
+    std::fs::write(f.0.join("work/.env"), "PORT=8080\n").unwrap();
+    let out = f.cmd(&["secure", "--dry-run", "--json"]).env("CODEX_SANDBOX", "1").output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(err_json(&out)["code"], "no_vault");
+    for (args, expected) in [
+        (&["lease", "ls"][..], "no active leases"),
+        (&["request", "ls"], "no pending access requests"),
+        (&["sso", "ls"], "no SSO portals"),
+    ] {
+        let out = f.run(args);
+        assert!(out.status.success(), "{args:?}");
+        assert!(String::from_utf8_lossy(&out.stdout).starts_with(expected));
+    }
+
+    f.daemon_untouched();
+}
+
+#[test]
+fn human_only_refusals_name_the_action_and_allowed_path() {
+    let f = Fixture::new("human-only");
+    f.use_env_caller();
+    let request_next = |id| format!("the user answers in the Karambit app, or runs karambit request approve {id} in a plain terminal");
+    for (args, action, next) in [
+        (&["lease", "grant", "dev/db", "--to", "codex"][..], "granting a lease",
+            "ask for it instead: karambit request dev/db --wait".into()),
+        (&["get", "dev/db"], "get", "to use the secret, run: karambit run -e VAR=dev/db -- CMD".into()),
+        (&["request", "ls"], "listing access requests", request_next("ID")),
+        (&["request", "approve", "X"], "approving an access request", request_next("X")),
+        (&["request", "deny", "X Y"], "denying an access request", request_next("'X Y'")),
+    ] {
+        let out = f.cmd(args).env("CODEX_SANDBOX", "1").arg("--json").output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        let error = err_json(&out);
+        assert_eq!(error["v"], 1);
+        assert_eq!(error["code"], "human_only");
+        assert_eq!(error["retry"], "no");
+        assert_eq!(error["actor"], "user");
+        assert!(error["message"].as_str().unwrap().starts_with(&format!("{action} is human-only;")), "{error}");
+        assert_eq!(error["next"], next);
+        let out = f.cmd(args).env("CODEX_SANDBOX", "1").output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stderr),
+            format!("karambit: {}\n  next: {next}\n", error["message"].as_str().unwrap()));
+    }
+    let out = f.cmd(&["request", "ls", "--json"]).env("SSH_TTY", "/dev/ttys001").output().unwrap();
+    let error = err_json(&out);
+    assert_eq!(error["code"], "human_only");
+    assert!(error["message"].as_str().unwrap().contains("arrived over SSH"));
+    assert_eq!(error["next"], "run this command in a plain terminal on this Mac");
     f.daemon_untouched();
 }

@@ -50,8 +50,11 @@ A refusal, with `--json` or `KARAMBIT_FORMAT=json` (stderr, one line):
 - `ask_user`: the narrowest command the user could approve: this agent, this folder,
   this program, one hour. It is a suggestion for the user to review. Karambit never
   runs it and never suggests `--to any`.
+- `request_argv`: the command the agent can run to ask for access, when available.
 - `blockers`: every problem found, when there is more than one, so one run reports all
   of them.
+
+If you get `no_vault`, ask the user to run `karambit init --paper` in a plain terminal, then try again.
 
 Exit 125 means karambit stopped before the command started (refused, bad command line,
 unknown profile, daemon unavailable). A command can also exit 125 itself. To be sure,

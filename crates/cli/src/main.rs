@@ -945,7 +945,6 @@ fn print_status(st: &serde_json::Value) {
     if let Some(to) = st["backup_rotation"]["to"].as_str() {
         println!("warning     backup rotation to {to} is unfinished: keep both paper sheets, then run `karambit backup rotate` to finish it");
     }
-    if st["initialized"] != true { println!("next        karambit init --paper"); }
 }
 
 /// `--pretty`, or stdout is a terminal: indent JSON. Otherwise one compact line.
@@ -1252,9 +1251,24 @@ fn real_main() -> Result<ExitCode> {
     let paths = v.paths.clone();
     let caller = v.caller.clone();
     let operation = || dispatch(cli, v);
-    if let Some(action) = action {
+    let result = if let Some(action) = action {
         karambit_core::audit::run(&paths, action, &[], &caller, json!({}), operation)
-    } else { operation() }
+    } else { operation() };
+    result.map_err(|error| {
+        if let Some(missing) = error.downcast_ref::<karambit_core::VaultNotInitialized>() {
+            return no_vault(&missing.root, &caller);
+        }
+        // A launch can work without local keys. Only reclassify an actual failure.
+        if status::before_launch() && !paths.initialized()
+            && !error.is::<karambit_core::fence::HumanOnly>()
+            && error.downcast_ref::<explain::Refused>().is_none_or(|r| matches!(
+                r.0.code, explain::Code::NotFound | explain::Code::NoProfile
+                    | explain::Code::DaemonUnavailable | explain::Code::LaunchFailed | explain::Code::Refused))
+        {
+            return no_vault(&paths.root, &caller);
+        }
+        error
+    })
 }
 
 /// The capability-fence verb a command performs, or None when agents may run it.
@@ -1310,10 +1324,74 @@ fn command_verb(cmd: &Cmd) -> Option<Verb> {
     }
 }
 
+fn vault_next(caller: &karambit_core::Caller) -> &'static str {
+    if caller.is_agent() {
+        "ask the user to run `karambit init --paper` in a plain terminal (Touch ID), then try again"
+    } else if caller.remote && !caller.remote_allowed {
+        "run `karambit init --paper` in a plain terminal on this Mac"
+    } else {
+        "run `karambit init --paper`"
+    }
+}
+
+fn no_vault(root: &std::path::Path, caller: &karambit_core::Caller) -> anyhow::Error {
+    explain::Refused(explain::Refusal::new(explain::Code::NoVault, vec![],
+        format!("vault not initialized at {}", root.display()), vault_next(caller))).into()
+}
+
+fn human_only(error: anyhow::Error, cmd: Option<&Cmd>, name: Option<&str>) -> anyhow::Error {
+    let Some(fence) = error.downcast_ref::<karambit_core::fence::HumanOnly>() else { return error; };
+    let action = match cmd {
+        Some(Cmd::Request(args)) => match &args.cmd {
+            Some(RequestCmd::List) => Some("listing access requests"),
+            Some(RequestCmd::Approve { .. }) => Some("approving an access request"),
+            Some(RequestCmd::Deny { .. }) => Some("denying an access request"),
+            _ => None,
+        },
+        Some(Cmd::Login { .. }) => Some("login"),
+        Some(Cmd::Logout { .. }) => Some("logout"),
+        _ => None,
+    };
+    let message = match action {
+        Some(action) => fence.message(Some(action)),
+        None => format!("{error:#}"),
+    };
+    let mut r = explain::Refusal::new(explain::Code::HumanOnly, vec![], message,
+        "ask the user to run this command in a plain terminal");
+    if fence.agent.is_none() {
+        r.next = "run this command in a plain terminal on this Mac".into();
+    } else if let Some(name) = name {
+        let spec = explain::shell_quote(&[format!("VAR={name}")]);
+        r.next = format!("to use the secret, run: karambit run -e {spec} -- CMD");
+    } else {
+        match cmd {
+            Some(Cmd::Lease { cmd: LeaseCmd::Grant { patterns, portal: None, folder: None, .. } })
+                if !patterns.is_empty() && patterns.iter().all(|name| karambit_core::store::validate_name(name).is_ok()) =>
+            {
+                let argv = explain::request_command(patterns, vec![]);
+                r.next = format!("ask for it instead: {}", explain::shell_quote(&argv));
+                r.request_argv = Some(argv);
+            }
+            Some(Cmd::Lease { cmd: LeaseCmd::Grant { .. } } | Cmd::Yolo { cmd: YoloCmd::Start { .. } }) =>
+                r.next = "ask the user to run it in a plain terminal".into(),
+            Some(Cmd::Request(args)) => {
+                let id = match &args.cmd {
+                    Some(RequestCmd::Approve { id } | RequestCmd::Deny { id }) => id.as_str(),
+                    _ => "ID",
+                };
+                let id = explain::shell_quote(&[id.to_owned()]);
+                r.next = format!("the user answers in the Karambit app, or runs karambit request approve {id} in a plain terminal");
+            }
+            _ => {}
+        }
+    }
+    explain::Refused(r).into()
+}
+
 fn dispatch(cli: Cli, mut v: Karambit) -> Result<ExitCode> {
     // Capability fence, CLI layer: before any prompt, file read or daemon request.
     if let Some(verb) = command_verb(&cli.cmd) {
-        v.require_human(verb, Layer::Cli)?;
+        v.require_human(verb, Layer::Cli).map_err(|e| human_only(e, Some(&cli.cmd), None))?;
     }
     let revive = matches!(&cli.cmd, Cmd::Revive(_));
     match cli.cmd {
@@ -1374,11 +1452,22 @@ fn dispatch(cli: Cli, mut v: Karambit) -> Result<ExitCode> {
             if cli.json { print_json(&r) } else { println!("initialized {}", v.paths.root.display()) }
         }
         Cmd::Status => {
+            if !v.paths.initialized() {
+                let next = vault_next(&v.caller);
+                if cli.json {
+                    print_json(&json!({"root": v.paths.root, "initialized": false, "secrets": 0,
+                        "caller": v.caller, "yolos": [], "next": next}));
+                } else {
+                    println!("vault not initialized at {}\n  next: {next}", v.paths.root.display());
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
             let mut st = v.status()?;
-            st["yolos"] = json!(v.yolos()?);
+            let yolos = v.yolos()?;
+            st["yolos"] = json!(yolos);
             if cli.json { print_json(&st) } else {
                 print_status(&st);
-                for y in v.yolos()? { println!("YOLO: {}/ · {} · {} left", y.path, y.to_label, dur(y.remaining)); }
+                for y in yolos { println!("YOLO: {}/ · {} · {} left", y.path, y.to_label, dur(y.remaining)); }
             }
         }
         Cmd::Add { name, access, touch, human_only, public, force } => {
@@ -1416,7 +1505,7 @@ fn dispatch(cli: Cli, mut v: Karambit) -> Result<ExitCode> {
             // Public entries are readable by agents; real secrets are not.
             let is_public = v.list(Some(&name))?.iter().any(|m| m.name == name && m.public);
             if !is_public {
-                v.require_human(Verb::Get, Layer::Cli)?;
+                v.require_human(Verb::Get, Layer::Cli).map_err(|e| human_only(e, None, Some(&name)))?;
             }
             if stdout && !is_public && std::io::stdout().is_terminal() {
                 eprintln!("(printing secret to terminal)");
@@ -1793,18 +1882,8 @@ fn parse_aws_command(args: &[String]) -> Result<(&str, Option<&str>, &[String])>
     Ok((profile, region, &args[separator + 1..]))
 }
 
-fn cli_error(error: impl std::fmt::Display) -> String {
-    error.to_string().replace("karambit aws sso login", "karambit login")
-        .replace("karambit aws sso logout", "karambit logout")
-        .replace("karambit aws sso portals", "karambit sso ls")
-        .replace("karambit aws sso", "karambit sso")
-        .replace("karambit aws run", "karambit aws")
-        .replace("AWS SSO login is human-only", "login is human-only")
-        .replace("AWS SSO logout is human-only", "logout is human-only")
-}
-
 fn one_line_error(error: impl std::fmt::Display) -> String {
-    cli_error(error).split_whitespace().collect::<Vec<_>>().join(" ")
+    error.to_string().split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// A daemon older than this command answers an unknown request with `bad request`.
@@ -2307,11 +2386,12 @@ fn main() -> ExitCode {
         }
         u.0.exit();
     }
+    let e = human_only(e, None, None);
     let refusal = match e.downcast_ref::<explain::Refused>() {
         Some(r) => Some(r.0.clone()),
         // `run` / `aws PROFILE` failed before the command started: say so with exit 125.
         None if status::before_launch() => {
-            let message = cli_error(format!("{e:#}"));
+            let message = format!("{e:#}");
             let code = if message.contains("is human-only; refused") { explain::Code::HumanOnly } else { explain::Code::LaunchFailed };
             Some(explain::Refusal::new(code, vec![], message, if code == explain::Code::HumanOnly {
                 "don't retry; ask the user to run the command in a plain terminal"
@@ -2321,9 +2401,13 @@ fn main() -> ExitCode {
     };
     if let Some(r) = refusal {
         status::finish_err(r.to_json());
-        return r.print(json);
+        r.print(json);
+        // These two refusals previously used the plain error exit outside launches.
+        return if !status::before_launch() && matches!(r.code, explain::Code::HumanOnly | explain::Code::NoVault) {
+            ExitCode::FAILURE
+        } else { ExitCode::from(explain::EXIT_REFUSED) };
     }
-    let message = cli_error(format!("{e:#}"));
+    let message = format!("{e:#}");
     let error = json!({"code": "error", "message": message});
     status::finish_err(error.clone());
     if json {
@@ -2348,20 +2432,21 @@ const AGENT_COMMANDS: &[(&str, &str)] = &[
 /// `karambit help agent`: everything an agent needs, generated from the code tables.
 fn agent_guide() -> String {
     let mut s = String::from("karambit agent guide v1\n\
-You never see secret values. A program you start with `karambit run` gets them in its\n\
-environment, and karambit replaces any value in its output with [REDACTED:name].\n\nUse:\n");
+`karambit run` injects secrets into CMD and redacts its output as [REDACTED:name].\n\
+\nUse:\n");
     let w = AGENT_COMMANDS.iter().map(|(c, _)| c.len()).max().unwrap_or(0);
     for (c, what) in AGENT_COMMANDS { s.push_str(&format!("  {c:<w$}  {what}\n")); }
     s.push_str("\nAccess (ls): public, agents = use now; agents-touch = needs temporary access from the user;\n\
 me-touch = only with temporary access. Ask for it: karambit request (the user approves).\n\
 Never print, encode, copy or send a secret value. get, add, rm, mv, lease grant, yolo start,\n\
 request approve, block, unblock and relaxing policy are human-only.\n\n\
-Refused or failed before CMD started: exit 125, reason on stderr. With --json (or\n\
-KARAMBIT_FORMAT=json): {\"error\":{code,next,retry,actor,ask_user?,blockers?}}.\n\
+Before CMD starts, refusals exit 125. On stderr with --json or\n\
+KARAMBIT_FORMAT=json: {\"error\":{code,next,retry,actor,ask_user?,request_argv?,blockers?}}.\n\
 retry: no = change something first; once = one more try; after_user = wait for the user.\n\
 ask_user.shell is for the user to review and run. Never run it yourself. Never loop.\n\
-CMD can exit 125 too. To be sure: karambit run --status-fd 3 ... 3>&1 1>&2\n\
-(stdout is then one line: {\"v\":1,\"started\":true,\"exit\":N} or started:false + error).\n\nCodes:\n");
+Run request_argv to ask for access.\n\
+CMD can exit 125 too. Check with: karambit run --status-fd 3 ... 3>&1 1>&2\n\
+(stdout: {\"v\":1,\"started\":true,\"exit\":N} or started:false + error).\n\nCodes:\n");
     let w = explain::Code::ALL.iter().map(|c| c.as_str().len()).max().unwrap_or(0);
     for c in explain::Code::ALL {
         let (what, todo) = c.help();
@@ -2613,12 +2698,23 @@ mod tests {
         }
     }
 
+    fn expected_fence_action(verb: Verb, args: &[&str]) -> &'static str {
+        match args {
+            ["request", "ls"] => "listing access requests",
+            ["request", "approve", ..] => "approving an access request",
+            ["request", "deny", ..] => "denying an access request",
+            ["login", ..] => "login",
+            ["logout", ..] => "logout",
+            _ => karambit_core::fence::AGENT_DENIED_VERBS.iter().find(|r| r.verb == verb).unwrap().what,
+        }
+    }
+
     #[test]
     fn agent_caller_is_refused_at_the_cli_for_every_cli_fenced_verb() {
         let v = fence_vault("agent", true);
         let before = std::fs::read(v.paths.secret("test/bio").unwrap()).unwrap();
         for (verb, args) in cli_cases() {
-            let what = karambit_core::fence::AGENT_DENIED_VERBS.iter().find(|r| r.verb == verb).unwrap().what;
+            let what = expected_fence_action(verb, &args);
             let agent = Karambit { paths: v.paths.clone(), cfg: v.cfg.clone(), caller: v.caller.clone(), run_cmd: None };
             let error = dispatch(parse(&args), agent).err().unwrap_or_else(|| panic!("{args:?} was not refused"));
             // A refusal here means no prompt, no stdin read and no daemon request happened.
@@ -2637,7 +2733,7 @@ mod tests {
         let v = fence_vault("remote", false);
         let before = std::fs::read(v.paths.secret("test/bio").unwrap()).unwrap();
         for (verb, args) in cli_cases() {
-            let what = karambit_core::fence::AGENT_DENIED_VERBS.iter().find(|r| r.verb == verb).unwrap().what;
+            let what = expected_fence_action(verb, &args);
             let caller = karambit_core::Caller { remote: true, ..Default::default() };
             let remote = Karambit { paths: v.paths.clone(), cfg: v.cfg.clone(), caller, run_cmd: None };
             let error = dispatch(parse(&args), remote).err().unwrap_or_else(|| panic!("{args:?} was not refused"));

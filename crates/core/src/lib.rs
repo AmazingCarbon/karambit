@@ -260,6 +260,20 @@ pub struct CopyResult {
     pub clears_in: u32,
 }
 
+/// An operation needed local vault keys that have not been initialized.
+#[derive(Debug)]
+pub struct VaultNotInitialized {
+    pub root: std::path::PathBuf,
+}
+
+impl std::fmt::Display for VaultNotInitialized {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "vault not initialized at {} (run `karambit init`)", self.root.display())
+    }
+}
+
+impl std::error::Error for VaultNotInitialized {}
+
 impl Karambit {
     /// Open the vault for a CLI invocation (caller chain auto-detected).
     pub fn open_cli() -> Result<Karambit> {
@@ -277,7 +291,7 @@ impl Karambit {
 
     fn require_init(&self) -> Result<()> {
         if !self.paths.initialized() {
-            bail!("vault not initialized at {} (run `karambit init`)", self.paths.root.display());
+            return Err(VaultNotInitialized { root: self.paths.root.clone() }.into());
         }
         Ok(())
     }
@@ -884,7 +898,6 @@ impl Karambit {
 
     /// End leases early: all on the matching secrets, or only `to`'s.
     pub fn revoke_lease_for(&self, patterns: &[String], to: Option<&lease::Grantee>) -> Result<Vec<String>> {
-        self.require_init()?;
         let r = if daemon::running(&self.paths.root) {
             daemon::request(&self.paths, &daemon::Req::Revoke { patterns: patterns.to_vec(), grantee: to.cloned() })?
         } else {
@@ -1710,7 +1723,7 @@ impl Karambit {
             let lock = store::lock_config(&self.paths)?;
             let mut cfg = lock.load()?;
             if cfg.sso_portals.remove(name).is_none() {
-                bail!("no SSO portal named {name:?} (see `karambit aws sso portals`)");
+                bail!("no SSO portal named {name:?} (see `karambit sso ls`)");
             }
             lock.save(&cfg)?;
             Ok(cfg)
@@ -1725,10 +1738,10 @@ impl Karambit {
         let pick = match name {
             Some(n) => n.to_string(),
             None if names.len() == 1 => names[0].clone(),
-            None if names.is_empty() => bail!("no SSO portal yet: karambit aws sso portal add NAME --start-url URL --region REGION"),
+            None if names.is_empty() => bail!("no SSO portal yet: karambit sso portal add NAME --start-url URL --region REGION"),
             None => bail!("several SSO portals ({}): say which one", names.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")),
         };
-        let p = self.cfg.sso_portals.get(&pick).with_context(|| format!("no SSO portal named {pick:?} (see `karambit aws sso portals`)"))?;
+        let p = self.cfg.sso_portals.get(&pick).with_context(|| format!("no SSO portal named {pick:?} (see `karambit sso ls`)"))?;
         Ok((pick, p.clone()))
     }
 

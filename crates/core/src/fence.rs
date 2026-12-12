@@ -11,7 +11,7 @@
 
 use crate::agent::Caller;
 use crate::daemon::Req;
-use anyhow::{Result, bail};
+use anyhow::Result;
 
 /// A capability that agent callers are denied. Variants mirror the operations, not
 /// the wire requests: several `Req` variants and CLI commands can map to one verb.
@@ -54,15 +54,15 @@ pub enum Verb {
     NoRedact,
     /// `daemon stop`.
     DaemonStop,
-    /// `aws sso login` and the daemon login commit.
+    /// `login` and the daemon login commit.
     SsoLogin,
-    /// `aws sso logout`.
+    /// `logout`.
     SsoLogout,
-    /// `aws sso portal add`.
+    /// `sso portal add`.
     SsoPortalAdd,
-    /// `aws sso portal rm`.
+    /// `sso portal rm`.
     SsoPortalRemove,
-    /// `aws sso portal limit`.
+    /// `sso portal limit`.
     SsoPortalLimit,
     /// Register SSO profiles with the daemon.
     SsoRegister,
@@ -228,18 +228,39 @@ pub fn remote_refusal(what: &str) -> String {
     format!("{what} is human-only; refused because the caller arrived over SSH (sshd in the process chain or SSH_CONNECTION/SSH_TTY set). Use the karambit GUI or a terminal on this Mac, or a human can run `karambit config allow-ssh-human on` locally.")
 }
 
+/// A capability fence refusal. The CLI can attach command-specific guidance.
+#[derive(Debug)]
+pub struct HumanOnly {
+    what: &'static str,
+    pub agent: Option<String>,
+}
+
+impl HumanOnly {
+    pub fn message(&self, action: Option<&str>) -> String {
+        let what = action.unwrap_or(self.what);
+        match &self.agent {
+            Some(agent) => refusal(what, agent),
+            None => remote_refusal(what),
+        }
+    }
+}
+
+impl std::fmt::Display for HumanOnly {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message(None))
+    }
+}
+
+impl std::error::Error for HumanOnly {}
+
 /// Refuse `verb` when the caller chain includes an agent, or the caller is remote
 /// (SSH) and `allow_ssh_human` is off, and the table fences it here.
 pub fn require_human(caller: &Caller, verb: Verb, layer: Layer) -> Result<()> {
     if agent_denied(verb, layer)
         && let Some(r) = lookup(verb)
+        && (caller.agent.is_some() || (caller.remote && !caller.remote_allowed))
     {
-        if let Some(agent) = &caller.agent {
-            bail!("{}", refusal(r.what, agent));
-        }
-        if caller.remote && !caller.remote_allowed {
-            bail!("{}", remote_refusal(r.what));
-        }
+        return Err(HumanOnly { what: r.what, agent: caller.agent.clone() }.into());
     }
     Ok(())
 }

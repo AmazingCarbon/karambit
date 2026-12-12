@@ -15,13 +15,14 @@
 
 use karambit_core::daemon::LeaseView;
 use karambit_core::{Caller, Config, SecretMeta, Tier};
-use std::process::ExitCode;
 
 /// Exit code for "karambit refused before your command ran" (126/127 belong to the shell).
 pub const EXIT_REFUSED: u8 = 125;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Code {
+    /// The vault has not been initialized.
+    NoVault,
     /// The secret name doesn't exist.
     NotFound,
     /// Only me · Touch ID (or legacy Only me): agents are refused.
@@ -89,6 +90,8 @@ pub struct Refusal {
     pub actor: Actor,
     /// A command for the human to review and run (never run by karambit), as argv.
     pub ask_user: Option<Vec<String>>,
+    /// An access request the agent can file.
+    pub request_argv: Option<Vec<String>>,
     /// Every problem found, in priority order; `code` is the first one's. Empty when
     /// there is only the one reason.
     pub blockers: Vec<Blocker>,
@@ -97,7 +100,7 @@ pub struct Refusal {
 impl Code {
     /// Every code, in the order `karambit help agent` lists them.
     pub const ALL: &'static [Code] = &[
-        Code::NotFound, Code::HumanOnly, Code::NeedsLease, Code::LeaseMismatch, Code::RequestDenied, Code::RequestExpired, Code::SsoSignedOut,
+        Code::NoVault, Code::NotFound, Code::HumanOnly, Code::NeedsLease, Code::LeaseMismatch, Code::RequestDenied, Code::RequestExpired, Code::SsoSignedOut,
         Code::PolicyDenied, Code::Killed, Code::NotPinned, Code::ProfileUntrusted, Code::NoProfile,
         Code::BadEnvFile, Code::Usage, Code::DaemonUnavailable, Code::LaunchFailed, Code::Refused,
     ];
@@ -105,6 +108,7 @@ impl Code {
     /// One-line meaning and what to do, for `karambit help agent`.
     pub fn help(self) -> (&'static str, &'static str) {
         match self {
+            Code::NoVault => ("vault not initialized", "ask the user to run `karambit init --paper`"),
             Code::NotFound => ("no secret with that name", "check `karambit ls`; ask the user to add it"),
             Code::HumanOnly => ("Only me · Touch ID, or a human-only command", "ask the user to run it"),
             Code::NeedsLease => ("Agents · Touch ID, no temporary access", "ask the user to run `ask_user`"),
@@ -129,7 +133,7 @@ impl Code {
     fn defaults(self) -> (Retry, Actor) {
         match self {
             Code::NotFound | Code::NoProfile | Code::BadEnvFile | Code::Usage | Code::LaunchFailed => (Retry::No, Actor::Agent),
-            Code::NeedsLease | Code::LeaseMismatch | Code::SsoSignedOut | Code::ProfileUntrusted => (Retry::AfterUser, Actor::User),
+            Code::NoVault | Code::NeedsLease | Code::LeaseMismatch | Code::SsoSignedOut | Code::ProfileUntrusted => (Retry::AfterUser, Actor::User),
             Code::HumanOnly | Code::PolicyDenied | Code::Killed | Code::NotPinned | Code::Refused | Code::RequestDenied | Code::RequestExpired => (Retry::No, Actor::User),
             Code::DaemonUnavailable => (Retry::Once, Actor::Agent),
         }
@@ -137,6 +141,7 @@ impl Code {
 
     pub fn as_str(self) -> &'static str {
         match self {
+            Code::NoVault => "no_vault",
             Code::NotFound => "not_found",
             Code::HumanOnly => "human_only",
             Code::NeedsLease => "needs_lease",
@@ -185,7 +190,7 @@ pub fn shell_quote(argv: &[String]) -> String {
 impl Refusal {
     pub fn new(code: Code, secrets: Vec<String>, message: impl Into<String>, next: impl Into<String>) -> Refusal {
         let (retry, actor) = code.defaults();
-        Refusal { code, secrets, message: message.into(), next: next.into(), retry, actor, ask_user: None, blockers: vec![] }
+        Refusal { code, secrets, message: message.into(), next: next.into(), retry, actor, ask_user: None, request_argv: None, blockers: vec![] }
     }
 
     pub fn to_json(&self) -> serde_json::Value {
@@ -194,20 +199,22 @@ impl Refusal {
         if let Some(argv) = &self.ask_user {
             v["ask_user"] = serde_json::json!({"argv": argv, "shell": shell_quote(argv)});
         }
+        if let Some(argv) = &self.request_argv {
+            v["request_argv"] = serde_json::json!(argv);
+        }
         if !self.blockers.is_empty() {
             v["blockers"] = self.blockers.iter().map(|b| serde_json::json!({"code": b.code.as_str(), "secrets": b.secrets})).collect();
         }
         v
     }
 
-    pub fn print(&self, json: bool) -> ExitCode {
+    pub fn print(&self, json: bool) {
         if json {
             // Errors go to stderr in both modes; stdout stays the command's own output.
             eprintln!("{}", serde_json::json!({"error": self.to_json()}));
         } else {
             eprintln!("karambit: {}\n  next: {}", self.message, self.next);
         }
-        ExitCode::from(EXIT_REFUSED)
     }
 }
 
@@ -358,8 +365,9 @@ pub fn explain_for(caller: &Caller, cfg: &Config, items: &[SecretMeta], leases: 
                 format!("{} {} Only me · Touch ID: agents are refused", quote_list(&human), if human.len() == 1 { "is" } else { "are" }),
                 "don't retry; ask the user to run the command themselves, or to change its access in the Karambit app if agents should use it");
             // A request can only be filed for current levels, not for the retired "Only me".
-            if let Some(req) = request_shell(&human, caller, cwd, program, script).filter(|_| human.iter().all(|n| !retired.contains(n))) {
-                r.next = format!("don't retry as is; ask for temporary access with `{req}` (the user approves with Touch ID), or ask the user to run the command themselves");
+            if let Some(req) = request_argv(&human, caller, cwd, program, script).filter(|_| human.iter().all(|n| !retired.contains(n))) {
+                r.next = format!("don't retry as is; ask for temporary access with `{}` (the user approves with Touch ID), or ask the user to run the command themselves", shell_quote(&req));
+                r.request_argv = Some(req);
                 r.retry = Retry::AfterUser;
             }
             found.push(r);
@@ -371,23 +379,27 @@ pub fn explain_for(caller: &Caller, cfg: &Config, items: &[SecretMeta], leases: 
                 Some(argv) => format!("Karambit app → secret → Temporary access, or in a plain terminal: `{}`", shell_quote(argv)),
                 None => "Karambit app → secret → Temporary access".into(),
             };
+            let request = request_argv(&needs, caller, cwd, program, script);
             let mut r = Refusal::new(Code::NeedsLease, needs.clone(),
                 format!("{} {} Agents · Touch ID and you have no temporary access", quote_list(&needs), if needs.len() == 1 { "is" } else { "are" }),
-                match request_shell(&needs, caller, cwd, program, script) {
-                    Some(req) => format!("ask for it with `{req}` (the user approves with Touch ID), or ask the user to grant it ({how}); then retry"),
+                match &request {
+                    Some(req) => format!("ask for it with `{}` (the user approves with Touch ID), or ask the user to grant it ({how}); then retry", shell_quote(req)),
                     None => format!("ask the user to grant it ({how}), then retry"),
                 });
+            r.request_argv = request;
             r.ask_user = grant;
             found.push(r);
         }
         let mismatch = take(mismatch, &mut seen);
         if !mismatch.is_empty() {
+            let request = request_argv(&mismatch, caller, cwd, program, script);
             let mut r = Refusal::new(Code::LeaseMismatch, mismatch.clone(),
                 format!("temporary access to {} doesn't cover this run (other agent, folder or program, or uses ran out)", quote_list(&mismatch)),
-                match request_shell(&mismatch, caller, cwd, program, script) {
-                    Some(req) => format!("run `karambit lease ls` to see its limits; for access that fits this run use `{req}`, or ask the user for a new grant"),
+                match &request {
+                    Some(req) => format!("run `karambit lease ls` to see its limits; for access that fits this run use `{}`, or ask the user for a new grant", shell_quote(req)),
                     None => "run `karambit lease ls` to see its limits; ask the user for a new grant if needed".into(),
                 });
+            r.request_argv = request;
             r.ask_user = grant_argv(&mismatch, caller, cwd, program, script);
             found.push(r);
         }
@@ -433,20 +445,30 @@ fn grant_argv(names: &[String], caller: &Caller, cwd: &str, program: Option<&str
 
 /// The narrowest request the agent could file for this run: these names, this folder, this
 /// program, one hour. None when the caller cannot file one (no kernel session, or over SSH).
-fn request_shell(names: &[String], caller: &Caller, cwd: &str, program: Option<&str>, script: Option<&str>) -> Option<String> {
+fn request_argv(names: &[String], caller: &Caller, cwd: &str, program: Option<&str>, script: Option<&str>) -> Option<Vec<String>> {
     if caller.session.is_none() || caller.remote { return None; }
-    let mut argv: Vec<String> = ["karambit", "request"].iter().map(|s| s.to_string()).collect();
-    argv.extend(names.iter().cloned());
-    argv.extend(["--hours".into(), "1".into()]);
-    if !cwd.is_empty() { argv.extend(["--cwd".into(), cwd.into()]); }
-    program_limits(&mut argv, program, script);
-    argv.push("--wait".into());
-    Some(shell_quote(&argv))
+    let mut options = vec!["--hours".into(), "1".into()];
+    if !cwd.is_empty() { options.extend(["--cwd".into(), cwd.into()]); }
+    program_limits(&mut options, program, script);
+    Some(request_command(names, options))
 }
 
-/// `--cmd` / `--script` for a grant or a request. Shells and wrappers can't be program limits
-/// (they would run anything). Neither can a bare interpreter (`node -e`): it is only
-/// suggested together with the script it runs.
+pub fn request_command(names: &[String], mut options: Vec<String>) -> Vec<String> {
+    let mut argv = vec!["karambit".into(), "request".into()];
+    options.push("--wait".into());
+    if names.iter().any(|name| name.starts_with('-')
+        || matches!(name.as_str(), "ls" | "list" | "status" | "cancel" | "approve" | "deny" | "help"))
+    {
+        argv.extend(options);
+        argv.push("--".into());
+        argv.extend_from_slice(names);
+    } else {
+        argv.extend_from_slice(names);
+        argv.extend(options);
+    }
+    argv
+}
+
 fn program_limits(argv: &mut Vec<String>, program: Option<&str>, script: Option<&str>) {
     if let Some(p) = program && !std::path::Path::new(p).file_name().and_then(|f| f.to_str()).is_some_and(|f| karambit_core::daemon::SHELLS.contains(&f)) {
         if !karambit_core::lease::is_interpreter_name(p) {
