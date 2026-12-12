@@ -4,11 +4,20 @@ This page is for maintainers. A release is made by `.github/workflows/release.ym
 installer checks, and what it does not prove, is in the
 [threat model](threat-model.md#release-installer-and-updater).
 
-1. **Choose the version and open a pull request.** Set `X.Y.Z` in `crates/core/Cargo.toml`,
-   `crates/cli/Cargo.toml` (also the version of the `karambit-core` dependency there),
-   `app/src-tauri/Cargo.toml` and `app/src-tauri/tauri.conf.json`. Build once so `Cargo.lock`
-   follows. Move the `[Unreleased]` entries of `CHANGELOG.md` under the new version. Open a pull
-   request and merge it.
+1. **Choose the version and open a pull request.** On a new branch, run:
+
+   ```sh
+   scripts/bump-version.sh X.Y.Z
+   ```
+
+   The script sets the version in `crates/core/Cargo.toml`, `crates/cli/Cargo.toml` (also the
+   version of the `karambit-core` dependency there), `app/src-tauri/Cargo.toml`,
+   `app/src-tauri/tauri.conf.json` and the three Karambit packages in `Cargo.lock`. It changes no
+   other file. It refuses the same version, a lower version (unless you add `--allow-downgrade`),
+   and a tree where these places do not hold the same version. If a step fails, it restores the
+   files. At the end it checks `Cargo.lock` with `cargo metadata --locked --offline`. It does not
+   commit, tag or push. Then move the `[Unreleased]` entries of `CHANGELOG.md` under the new
+   version, commit, open a pull request and merge it.
 2. **Rehearse (optional; recommended for the first release).** In GitHub, go to Actions, then
    Release, then Run workflow, on `main`. The workflow builds and checks the files and keeps them as
    the artifact `release-files`. It makes no attestation and no release.
