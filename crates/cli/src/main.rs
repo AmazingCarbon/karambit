@@ -1013,16 +1013,19 @@ fn print_status(st: &serde_json::Value) {
         // Older daemons (ui-v1 and earlier) report neither and do not enforce the policy section.
         _ => println!("daemon      older build: no build id or policy hash reported; it does not enforce the policy section (restart it from a current build)"),
     }
-    let c = &st["caller"];
-    match c["agent"].as_str() {
-        Some(_) => println!("you are     agent ({}) · `get`, `add`, `rm` and relaxing access are refused", c["kind"].as_str().unwrap_or("unknown")),
-        None => println!("you are     human (no agent detected in {})", c["chain"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" < ")).unwrap_or_default()),
-    }
+    print_status_caller(&st["caller"]);
     if st["locked_screen_blocked"].as_u64().unwrap_or(0) > 0 {
         println!("note        {} uses were blocked while the screen was locked", st["locked_screen_blocked"]);
     }
     if let Some(to) = st["backup_rotation"]["to"].as_str() {
         println!("warning     backup rotation to {to} is unfinished: keep both paper sheets, then run `karambit backup rotate` to finish it");
+    }
+}
+
+fn print_status_caller(c: &serde_json::Value) {
+    match c["agent"].as_str() {
+        Some(_) => println!("you are     agent ({}) · `get`, `add`, `rm` and relaxing access are refused", c["kind"].as_str().unwrap_or("unknown")),
+        None => println!("you are     human (no agent detected in {})", c["chain"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" < ")).unwrap_or_default()),
     }
 }
 
@@ -1546,7 +1549,9 @@ fn dispatch(cli: Cli, mut v: Karambit) -> Result<ExitCode> {
                     print_json(&json!({"root": v.paths.root, "initialized": false, "secrets": 0,
                         "caller": v.caller, "yolos": [], "next": next}));
                 } else {
-                    println!("vault not initialized at {}\n  next: {next}", v.paths.root.display());
+                    println!("vault       not initialized at {}", v.paths.root.display());
+                    print_status_caller(&json!(v.caller));
+                    println!("next        {next}");
                 }
                 return Ok(ExitCode::SUCCESS);
             }

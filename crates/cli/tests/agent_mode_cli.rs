@@ -207,7 +207,21 @@ fn no_vault_classifies_existing_failures_and_status_still_works() {
         "karambit: vault not initialized at {}\n  next: run `karambit init --paper`\n", f.0.join("vault").display()));
     let out = f.cmd(&["status"]).env("CODEX_SANDBOX", "1").output().unwrap();
     assert!(out.status.success());
-    assert!(String::from_utf8_lossy(&out.stdout).contains(&format!("next: {agent_next}")));
+    let vault_line = format!("vault       not initialized at {}", f.0.join("vault").display());
+    assert_eq!(String::from_utf8_lossy(&out.stdout), format!(
+        "{vault_line}\nyou are     agent (codex) · `get`, `add`, `rm` and relaxing access are refused\nnext        {agent_next}\n"));
+    let out = f.run(&["status"]);
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<_> = text.lines().collect();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0], vault_line);
+    assert!(lines[1].starts_with("you are     human (no agent detected in "));
+    assert_eq!(lines[2], "next        run `karambit init --paper`");
+    let out = f.cmd(&["status", "--json"]).env("CODEX_SANDBOX", "1").output().unwrap();
+    assert!(out.status.success());
+    let status: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(status["caller"]["kind"], "codex");
 
     // An already secured project can be previewed without reading vault metadata.
     std::fs::write(f.0.join("work/.env.schema"), "").unwrap();
