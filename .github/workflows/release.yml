@@ -263,7 +263,7 @@ jobs:
 
       # a. A real install. The installer verifies the checksum, the tarball entries and the
       # signatures, then activate.sh puts the files in place. A fresh runner has no vault, so
-      # activation needs no Touch ID (no keys folder: no pin staging).
+      # activation skips pin staging and needs no Touch ID.
       - name: Install (script on stdin of sh)
         timeout-minutes: 5
         run: |
@@ -272,6 +272,7 @@ jobs:
           run_installer
           [ "$INST_RC" = 0 ] || die "the installer failed (exit $INST_RC)"
           out_has "Karambit $VERSION is installed." || die "the installer did not say 'Karambit $VERSION is installed.'"
+          grep -Fxq 'Next: karambit init --paper' "$SMOKE/last.out" || die "the first install did not print 'Next: karambit init --paper'"
           out_has "checksum    ok" || die "the installer did not report a checked SHA-256"
           out_has "signatures  ok" || die "the installer did not report checked signatures"
 
@@ -336,6 +337,7 @@ jobs:
           run_installer
           [ "$INST_RC" = 0 ] || die "the install after the uninstall failed (exit $INST_RC)"
           out_has "Karambit $VERSION is installed." || die "the installer did not say 'Karambit $VERSION is installed.'"
+          grep -Fxq 'Next: karambit init --paper' "$SMOKE/last.out" || die "the install after uninstall did not print 'Next: karambit init --paper'"
           check_installed
           [ -f "$DATA_DIR/smoke-marker" ] || die "the install removed the data file $DATA_DIR/smoke-marker"
 

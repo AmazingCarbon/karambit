@@ -31,6 +31,17 @@ set -eu
 # System tools are called by absolute path, so a changed PATH cannot swap them. PATH itself
 # is not changed: the PATH note at the end reads the real PATH of the user.
 
+# Mirrors Paths::initialized in crates/core/src/store.rs.
+# Keep this check in both standalone installer scripts.
+vault_initialized() {
+  [ -e "$1/keys/bio.key" ] && [ -e "$1/keys/open.key" ]
+}
+
+# Status can pin the pair before init.
+has_trust_state() {
+  [ -e "$1/keys/helper.sha256" ] || [ -e "$1/keys/daemon.sha256" ] || vault_initialized "$1"
+}
+
 usage() {
   cat <<'EOF'
 Usage: activate.sh --cli FILE --helper FILE [--app DIR] --bin-dir DIR --app-dir DIR
@@ -97,15 +108,34 @@ if [ -z "$APP" ] && { [ -e "$APPS/Karambit.app" ] || [ -L "$APPS/Karambit.app" ]
 fi
 
 # --- Activation ---
-KEYS_DIR="${KARAMBIT_DIR:-$HOME/.local/share/karambit}/keys"
+KDIR="${KARAMBIT_DIR:-$HOME/.local/share/karambit}"
 PINS_STAGED=0
+HAD_PINS_OR_VAULT=0
+if has_trust_state "$KDIR"; then HAD_PINS_OR_VAULT=1; fi
 # An installed karambit that can stage the new pins. Without one, nothing here has approved
 # the new build for a vault that already exists (for example after --uninstall).
 HAD_CLI=0
 if [ -x "$BIN/karambit" ]; then HAD_CLI=1; fi
-if [ -n "$APP" ]; then /bin/mkdir -p "$BIN" "$APPS"; else /bin/mkdir -p "$BIN"; fi
+CHECK_BEFORE_APP=0
+HAD_BIN_DIR=0
+if [ -d "$BIN" ]; then HAD_BIN_DIR=1; fi
+if [ "$HAD_CLI" = 0 ] && [ "$HAD_PINS_OR_VAULT" = 1 ]; then
+  CHECK_BEFORE_APP=1
+  # Rollback can remove only files that this run creates.
+  for FILE in "$BIN/karambit" "$BIN/karambit-se-helper"; do
+    if [ -e "$FILE" ] || [ -L "$FILE" ]; then
+      echo "activate.sh: $FILE already exists. Nothing was installed." >&2
+      exit 1
+    fi
+  done
+fi
+if [ -n "$APP" ] && [ "$CHECK_BEFORE_APP" = 0 ]; then
+  /bin/mkdir -p "$BIN" "$APPS"
+else
+  /bin/mkdir -p "$BIN"
+fi
 
-if [ "$HAD_CLI" = 1 ] && [ -d "$KEYS_DIR" ]; then
+if [ "$HAD_CLI" = 1 ] && [ "$HAD_PINS_OR_VAULT" = 1 ]; then
   echo "==> staging pins with the installed (trusted) pair — Touch ID"
   if /usr/bin/cmp -s "$NEW_CLI" "$BIN/karambit" && /usr/bin/cmp -s "$NEW_HELPER" "$BIN/karambit-se-helper"; then
     echo "    binaries unchanged; nothing to stage"
@@ -119,23 +149,50 @@ fi
 
 /usr/bin/install -m 0755 "$NEW_CLI" "$BIN/karambit"
 /usr/bin/install -m 0755 "$NEW_HELPER" "$BIN/karambit-se-helper"
-if [ -n "$APP" ]; then
-  /bin/rm -rf "$APPS/Karambit.app"
-  /bin/cp -R "$APP" "$APPS/"
-fi
+install_app() {
+  if [ -n "$APP" ]; then
+    /bin/rm -rf "$APPS/Karambit.app"
+    /bin/cp -R "$APP" "$APPS/"
+  fi
+}
 
-# Restart the lease daemon on the new binary (ends active leases). Fresh vaults
-# (no keys yet) get their first pins from `karambit init`.
+if [ "$CHECK_BEFORE_APP" = 0 ]; then install_app; fi
+
+# Restart the lease daemon on the new binary. This ends active leases.
 "$BIN/karambit" daemon stop >/dev/null 2>&1 || true
 
-# --- What the user sees after the files are in place ---
-
-# Check that the new CLI runs. The output is captured, so a long output cannot flood the screen.
+# Check that the new CLI runs. Limit the output that the check can print.
 echo
 echo "Check: karambit status"
 ST_RC=0
 ST_OUT="$("$BIN/karambit" status 2>&1 </dev/null)" || ST_RC=$?
 if [ -n "$ST_OUT" ]; then printf '%s\n' "$ST_OUT" | /usr/bin/head -20 | /usr/bin/sed 's/^/  /'; fi
+
+TRUST_NOTE=0
+if [ "$CHECK_BEFORE_APP" = 1 ]; then
+  case "$ST_OUT" in
+    *"is not the pinned karambit"*|*"doesn't match the pinned"*)
+      "$BIN/karambit" daemon stop >/dev/null 2>&1 || true
+      /bin/rm -f -- "$BIN/karambit" "$BIN/karambit-se-helper"
+      if [ "$HAD_BIN_DIR" = 0 ]; then /bin/rmdir "$BIN" 2>/dev/null || true; fi
+      echo
+      cat <<'EOF'
+Karambit on this Mac trusts another build, and it refuses this one. Nothing was installed.
+Install the version that you had before, then update it (Touch ID):
+  curl -fsSL https://karambit.carbonx1.in/install.sh | sh -s -- --version X
+  karambit update
+X is that version ('--uninstall' printed it). If you do not know it, try the releases one at a time.
+The installer keeps a build only when Karambit accepts it.
+A copy built from source cannot be downloaded again. Then only its own two binaries are accepted.
+Do not run 'karambit helper pin'. It needs an installed build that is trusted.
+EOF
+      exit 1
+      ;;
+  esac
+  if [ "$ST_RC" != 0 ]; then TRUST_NOTE=1; fi
+  if [ -n "$APP" ]; then /bin/mkdir -p "$APPS"; fi
+  install_app
+fi
 if [ "$ST_RC" != 0 ]; then
   echo "note: 'karambit status' did not finish (exit $ST_RC). The files are installed."
 fi
@@ -162,26 +219,13 @@ if [ -n "${KARAMBIT_INSTALL_VERIFIED:-}" ]; then
   if [ -n "$VERIFIED" ]; then printf '  %-9s%s\n' verified "$VERIFIED"; fi
 fi
 
-# A vault exists and no installed karambit staged the pins of this build. The new
-# karambit decides: 'karambit status' refuses a daemon whose binary is not pinned (exit 1,
-# "is not the pinned karambit"). It needs no Touch ID and does not change the pins. It does
-# not look at the helper pin, but a release has one fixed CLI and helper pair. Only a status
-# that finishes is read as "the vault trusts this build".
-VAULT_NOTE=""
-if [ "$HAD_CLI" = 0 ] && [ -d "$KEYS_DIR" ] && [ "$ST_RC" != 0 ]; then
-  case "$ST_OUT" in
-    *"is not the pinned karambit"*|*"doesn't match the pinned"*) VAULT_NOTE=other ;;
-    *) VAULT_NOTE=unknown ;;
-  esac
-fi
-
 # The next command. The old binaries stay on the trusted list until the new pins are approved.
 if [ "$PINS_STAGED" = 1 ]; then
   NEXT_CMD="helper pin"
-elif [ ! -d "$KEYS_DIR" ]; then
+elif [ "$TRUST_NOTE" = 1 ]; then
+  NEXT_CMD=""
+elif ! vault_initialized "$KDIR"; then
   NEXT_CMD="init --paper"
-elif [ -n "$VAULT_NOTE" ]; then
-  NEXT_CMD="update"
 else
   NEXT_CMD="status"
 fi
@@ -215,8 +259,10 @@ case ":$PATH:" in
         echo "Add $BIN_SHOW to the PATH of your shell, then open a new terminal."
         ;;
     esac
-    echo "Or use the full path now:"
-    echo "  \"$BIN_SHOW/karambit\" $NEXT_CMD"
+    if [ -n "$NEXT_CMD" ]; then
+      echo "Or use the full path now:"
+      echo "  \"$BIN_SHOW/karambit\" $NEXT_CMD"
+    fi
     ;;
 esac
 
@@ -224,23 +270,14 @@ echo
 if [ "$PINS_STAGED" = 1 ]; then
   echo "Next: karambit helper pin"
   echo "The old binaries stay on the trusted list until you run it (Touch ID). Run it from a plain terminal, not from an agent."
-elif [ ! -d "$KEYS_DIR" ]; then
+elif [ "$NEXT_CMD" = "init --paper" ]; then
   echo "Next: karambit init --paper"
   echo "It makes the vault and a paper backup key (Touch ID)."
-elif [ -n "$VAULT_NOTE" ]; then
-  if [ "$VAULT_NOTE" = other ]; then
-    echo "WARNING: the vault on this Mac trusts another Karambit build. This build cannot open it."
-  else
-    echo "WARNING: a vault exists on this Mac and no installed Karambit approved this build."
-    echo "If this is not the same release as before, Karambit refuses to open the vault."
-  fi
-  echo "Fix: install the version you had before, then update it (Touch ID):"
-  echo "  curl -fsSL https://karambit.carbonx1.in/install.sh | sh -s -- --version X"
-  echo "  karambit update"
-  echo "X is that version ('--uninstall' prints it). If you do not know it, try a release:"
-  echo "this installer ends with 'ready' only when the vault accepts the build."
-  echo "This works when that copy came from a release. A copy built from source cannot be downloaded again."
-  echo "Do not run 'karambit helper pin' now. It needs an installed build that the vault trusts."
+elif [ "$TRUST_NOTE" = 1 ]; then
+  cat <<'EOF'
+WARNING: 'karambit status' did not finish, so the installer could not check that Karambit on this Mac accepts this build.
+Run 'karambit status'. If it says "is not the pinned karambit": uninstall this copy, install the version that you had before, then run 'karambit update'.
+EOF
 elif [ "$ST_RC" != 0 ]; then
   echo "Next: run 'karambit status' again. It did not finish (see the note above)."
 else
