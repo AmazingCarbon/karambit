@@ -85,11 +85,10 @@ where that data is. It first proves that each file is a Karambit file, and it st
 It refuses to run while the app is open. It never uses `sudo`.
 
 If you built Karambit from source and you want to use the vault again, do not uninstall. No release
-has the same bytes as your build. When a vault exists, the uninstall also prints the version that it
-removed. The vault trusts that build, and a different build cannot open it. To use the vault later,
-install that same version (`curl -fsSL https://karambit.carbonx1.in/install.sh | sh -s -- --version X`),
-then run `karambit update`. If you install a different build onto a vault with no installed
-`karambit`, the installer warns you and prints the same fix.
+has the same bytes as your build. When pins or an initialized vault exist, the uninstall prints
+the removed version and how to reinstall the trusted build. Pins can exist before init. If Karambit
+refuses a new build during installation, the installer removes the new binaries and leaves the
+app in place. Install the version you had before with `--version X`, then run `karambit update`.
 
 **Strict command.** This command does not use the project site. It downloads the installer
 straight from GitHub. Use it when you want only GitHub between you and the script:

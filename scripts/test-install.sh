@@ -187,9 +187,13 @@ mkdir -p "$STUBS"
 
 write_stub_source() {
   cat > "$SCRATCH/stub.c" <<'EOF'
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #ifndef STUB_BANNER
 #define STUB_BANNER "karambit"
@@ -200,7 +204,49 @@ write_stub_source() {
 #ifndef STUB_VERSION
 #define STUB_VERSION "0.0.0"
 #endif
-/* A stand-in for a Karambit binary. It opens nothing except the log file it is told to use.
+static int make_keys_dir(const char *home, char *path, size_t size) {
+  int len = snprintf(path, size, "%s/.local/share/karambit/keys", home);
+  if (len < 0 || (size_t)len >= size) return -1;
+  for (char *end = path + strlen(home) + 1; ; end++) {
+    if (*end != '/' && *end != '\0') continue;
+    char separator = *end;
+    *end = '\0';
+    if (mkdir(path, 0700) != 0 && errno != EEXIST) return -1;
+    if (separator == '\0') return 0;
+    *end = separator;
+  }
+}
+
+static int write_stub_pin(const char *dir, const char *name) {
+  char path[PATH_MAX];
+  int len = snprintf(path, sizeof(path), "%s/%s", dir, name);
+  if (len < 0 || (size_t)len >= sizeof(path)) return -1;
+  int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+  if (fd < 0) return errno == EEXIST ? 0 : -1;
+  const char body[] = "synthetic " STUB_NAME "\n";
+  ssize_t written = write(fd, body, sizeof(body) - 1);
+  int closed = close(fd);
+  return written == sizeof(body) - 1 && closed == 0 ? 0 : -1;
+}
+
+/* The status self-test can bootstrap the daemon pin and then the helper pin.
+   Use synthetic pin contents under the scratch HOME. */
+static int bootstrap_stub_pins(void) {
+  const char *home = getenv("HOME");
+  char dir[PATH_MAX];
+  char path[PATH_MAX];
+  if (home == NULL || *home == '\0' || make_keys_dir(home, dir, sizeof(dir)) != 0) return -1;
+  const char *key_files[] = {"bio.key", "open.key", "agent.key", "pub.json"};
+  for (size_t i = 0; i < sizeof(key_files) / sizeof(key_files[0]); i++) {
+    int len = snprintf(path, sizeof(path), "%s/%s", dir, key_files[i]);
+    if (len < 0 || (size_t)len >= sizeof(path)) return -1;
+    if (access(path, F_OK) == 0) return 0;
+  }
+  if (write_stub_pin(dir, "daemon.sha256") != 0) return -1;
+  return write_stub_pin(dir, "helper.sha256");
+}
+
+/* A stand-in for a Karambit binary.
    --version prints the version and is not logged (the installer calls it to read the
    installed version). "sleep" waits 60 seconds (the "app is open" case kills it). "status"
    prints one line. With KARAMBIT_STUB_PIN=mismatch, "status" does what the real karambit does
@@ -233,13 +279,18 @@ int main(int argc, char **argv) {
     }
   }
   fail = getenv("KARAMBIT_STUB_FAIL");
-  if (fail != NULL && argc > 1 && strcmp(fail, argv[1]) == 0) return 1;
+  if (fail != NULL && argc > 1 && strcmp(fail, argv[1]) == 0 && strcmp(fail, "status") != 0) return 1;
   if (argc > 1 && strcmp(argv[1], "status") == 0) {
     const char *pin = getenv("KARAMBIT_STUB_PIN");
     if (pin != NULL && strcmp(pin, "mismatch") == 0) {
       fprintf(stderr, "karambit: refusing to use an unverified daemon: %s is not the pinned karambit (see `karambit helper pin`)\n", argv[0]);
       return 1;
     }
+    if (bootstrap_stub_pins() != 0) {
+      fprintf(stderr, "stub status: could not bootstrap test pins\n");
+      return 1;
+    }
+    if (fail != NULL && strcmp(fail, "status") == 0) return 1;
     printf("stub status: all good\n");
   }
   return 0;
@@ -367,7 +418,12 @@ put_installed() {
     cp -R "$2" "$APPS/Karambit.app"
   fi
 }
-put_keys() { mkdir -p "$H/.local/share/karambit/keys"; }
+put_vault() {
+  local keys="$H/.local/share/karambit/keys"
+  mkdir -p "$keys"
+  : > "$keys/bio.key"
+  : > "$keys/open.key"
+}
 
 # copy_rel NAME: a writable copy of the good release tree. Sets RELX.
 copy_rel() {
@@ -422,7 +478,8 @@ case_01_fresh_install() {
     expect "output: provenance not verified" has_out 'provenance  NOT verified: gh is not installed. Only the checksum was checked.'
     expect "output: contents ok" has_out 'contents    ok (regular files and folders only, all in one folder)'
     expect "output: signatures ok" has_out 'signatures  ok (ad hoc, hardened runtime; not notarized)'
-    expect "output: next step init" has_text 'Next: karambit init --paper'
+    expect "status created the keys directory" test -d "$H/.local/share/karambit/keys"
+    expect "output: next step init" out_line 'Next: karambit init --paper'
     end_case
   done
 }
@@ -494,7 +551,7 @@ case_06_update_with_vault() {
   begin_case "update with a vault: pins are staged by the OLD pair, then files change"
   new_env 06
   put_installed "$STUBS/cli998" "$APP998"
-  put_keys
+  put_vault
   run_inst /bin/sh
   expect "exit 0" rc_zero
   expect "line 1 of the log: the OLD 9.9.8 stub stages the new pair" \
@@ -511,7 +568,7 @@ case_07_staging_fails() {
   begin_case "staging fails: nothing is replaced"
   new_env 07
   put_installed "$STUBS/cli998" "$APP998"
-  put_keys
+  put_vault
   XENV=(KARAMBIT_STUB_FAIL=helper)
   take_snap
   run_inst /bin/sh
@@ -527,7 +584,7 @@ case_08_same_binaries_with_vault() {
   begin_case "same binaries with a vault: nothing to stage"
   new_env 08
   put_installed "$STUBS/cli999" "$APP999"
-  put_keys
+  put_vault
   run_inst /bin/sh --version 9.9.9
   expect "exit 0" rc_zero
   expect "output: binaries unchanged" has_text 'binaries unchanged; nothing to stage'
@@ -1057,7 +1114,7 @@ case_25_next_line() {
   expect "fresh: init explanation" out_line 'It makes the vault and a paper backup key (Touch ID).'
   new_env 25b
   put_installed "$STUBS/cli998" "$APP998"
-  put_keys
+  put_vault
   XENV=("SHELL=/bin/zsh")
   run_inst /bin/sh
   expect "staged pins: next helper pin" out_line 'Next: karambit helper pin'
@@ -1066,7 +1123,7 @@ case_25_next_line() {
   expect "staged pins: the full path hint names helper pin" out_line "  \"$BIN/karambit\" helper pin"
   new_env 25c
   put_installed "$STUBS/cli999" "$APP999"
-  put_keys
+  put_vault
   run_inst /bin/sh --version 9.9.9
   expect "vault and same binaries: next nothing" out_line 'Next: nothing. Karambit is ready (try: karambit status).'
   expect "vault and same binaries: no init line" lacks_text 'karambit init'
@@ -1110,6 +1167,9 @@ case_27_status_failure() {
   expect "the CLI is installed" cmp -s "$BIN/karambit" "$STUBS/cli999"
   expect "the note names the exit code" out_line "note: 'karambit status' did not finish (exit 1). The files are installed."
   expect "the final block follows" out_line 'Karambit 9.9.9 is installed.'
+  expect "status created the keys directory" test -d "$H/.local/share/karambit/keys"
+  expect "no vault warning" lacks_text 'WARNING'
+  expect "next init" out_line 'Next: karambit init --paper'
   end_case
 }
 
@@ -1193,7 +1253,8 @@ install_full() {
   : > "$LOG"
 }
 put_user_data() {
-  mkdir -p "$H/.local/share/karambit/keys" "$H/Library/Application Support/dev.local.karambit"
+  put_vault
+  mkdir -p "$H/Library/Application Support/dev.local.karambit"
   echo "key bytes" > "$H/.local/share/karambit/keys/k1"
   echo "vault bytes" > "$H/.local/share/karambit/vault.db"
   echo "app data" > "$H/Library/Application Support/dev.local.karambit/state"
@@ -1246,7 +1307,9 @@ case_30_uninstall_cli_only() {
   expect "the helper is gone" test ! -e "$BIN/karambit-se-helper"
   expect "the app line says not installed" out_line '      app     not installed'
   expect "output: Karambit is removed." out_line 'Karambit is removed.'
-  expect "output: no data folder" out_line 'No Karambit data folder was found.'
+  expect "the keys directory was kept" test -d "$H/.local/share/karambit/keys"
+  expect "output: the data folder was kept" out_line 'Your data was NOT removed:'
+  expect "trust note" out_line 'Karambit on this Mac accepts only builds that it trusts. To use it here again, install the version that you removed first, then update:'
   end_case
 }
 
@@ -1568,31 +1631,31 @@ case_43_uninstall_with_vault() {
   put_user_data
   run_inst /bin/sh --uninstall
   expect "exit 0" rc_zero
-  expect "vault note: the version" has_out 'Your vault trusts the Karambit build that you removed (9.9.9). A different build cannot open it.'
-  expect "vault note: the way back" out_line 'To use the vault again later, install that same version first, then update:'
+  expect "vault note: the version" has_out 'Karambit on this Mac accepts only builds that it trusts. To use it here again, install the version that you removed first, then update:'
   expect "vault note: install command" out_line '  curl -fsSL https://karambit.carbonx1.in/install.sh | sh -s -- --version 9.9.9'
-  expect "vault note: update command" out_line '  karambit update'
   expect "vault note: source build limit" out_line 'This works when the removed copy came from a release. A copy built from source cannot be downloaded again.'
-  expect "the note is after the data list" test "$(grep -n '^Your data was NOT removed:' "$CASE_DIR/out" | cut -d: -f1)" -lt "$(grep -n '^Your vault trusts' "$CASE_DIR/out" | cut -d: -f1)"
+  expect "the note is after the data list" test "$(grep -n '^Your data was NOT removed:' "$CASE_DIR/out" | cut -d: -f1)" -lt "$(grep -n '^Karambit on this Mac accepts only builds' "$CASE_DIR/out" | cut -d: -f1)"
   expect "the install-again line is still last" test "$(last_out_line)" = 'To install again: curl -fsSL https://karambit.carbonx1.in/install.sh | sh'
   end_case
 }
 
 case_44_uninstall_without_vault() {
-  begin_case "--uninstall without a keys folder: no vault note"
+  begin_case "--uninstall before init reports trust only when pins exist"
   install_full 44
+  expect "status left a helper pin" test -f "$H/.local/share/karambit/keys/helper.sha256"
+  expect "status left a daemon pin" test -f "$H/.local/share/karambit/keys/daemon.sha256"
   mkdir -p "$H/Library/Application Support/dev.local.karambit"
   echo "app data" > "$H/Library/Application Support/dev.local.karambit/state"
   run_inst /bin/sh --uninstall
   expect "exit 0" rc_zero
   expect "the data block names the app data" out_line 'Your data was NOT removed:'
-  expect "no vault note" lacks_text 'trusts'
-  expect "no update command" lacks_text 'karambit update'
-  install_full 44b
-  mkdir -p "$H/.local/share/karambit"
+  expect "trust note" out_line 'Karambit on this Mac accepts only builds that it trusts. To use it here again, install the version that you removed first, then update:'
+  new_env 44b
+  put_installed "$STUBS/cli999" "$APP999"
+  mkdir -p "$H/.local/share/karambit/keys"
   run_inst /bin/sh --uninstall
-  expect "a vault folder without keys: exit 0" rc_zero
-  expect "a vault folder without keys: no vault note" lacks_text 'trusts'
+  expect "empty keys directory: exit 0" rc_zero
+  expect "empty keys directory: no trust note" lacks_text 'Karambit on this Mac accepts only builds'
   end_case
 }
 
@@ -1617,43 +1680,119 @@ case_46_vault_without_cli_build_differs() {
   put_user_data
   XENV=(KARAMBIT_STUB_PIN=mismatch SHELL=/bin/zsh)
   run_inst /bin/sh
-  expect "exit 0 (the files are installed)" rc_zero
-  expect "the CLI is installed" cmp -s "$BIN/karambit" "$STUBS/cli999"
-  expect "the app is installed" test -d "$APPS/Karambit.app"
+  expect "exit 1" test "$RC" -eq 1
+  expect "the CLI was rolled back" test ! -e "$BIN/karambit"
+  expect "the helper was rolled back" test ! -e "$BIN/karambit-se-helper"
+  expect "no app was installed" test ! -e "$APPS/Karambit.app"
   expect "the status output is shown" has_out 'is not the pinned karambit'
-  expect "installed line" out_line 'Karambit 9.9.9 is installed.'
-  expect "warning" out_line 'WARNING: the vault on this Mac trusts another Karambit build. This build cannot open it.'
-  expect "fix line" out_line 'Fix: install the version you had before, then update it (Touch ID):'
-  expect "install command" out_line '  curl -fsSL https://karambit.carbonx1.in/install.sh | sh -s -- --version X'
-  expect "update command" out_line '  karambit update'
-  expect "how to find the version" out_line "X is that version ('--uninstall' prints it). If you do not know it, try a release:"
-  expect "source build limit" out_line 'This works when that copy came from a release. A copy built from source cannot be downloaded again.'
-  expect "no pin command advice" out_line "Do not run 'karambit helper pin' now. It needs an installed build that the vault trusts."
-  expect "the order: fix, then X, then helper pin" test "$(grep -n '^Fix: install' "$CASE_DIR/out" | cut -d: -f1)" -lt "$(grep -n '^X is that version' "$CASE_DIR/out" | cut -d: -f1)"
-  expect "the order: X, then helper pin" test "$(grep -n '^X is that version' "$CASE_DIR/out" | cut -d: -f1)" -lt "$(grep -n "^Do not run 'karambit helper pin'" "$CASE_DIR/out" | cut -d: -f1)"
-  expect "the warning block is last: the helper pin sentence is the last line" test "$(last_out_line)" = "Do not run 'karambit helper pin' now. It needs an installed build that the vault trusts."
-  expect "the PATH hint names update, not status" out_line "  \"$BIN/karambit\" update"
-  expect "no ready line" lacks_text 'Karambit is ready'
+  expect "no success message" lacks_text 'Karambit 9.9.9 is installed.'
+  expect "no generic activation error" lacks_text 'the install step stopped'
   expect "no init line" lacks_text 'karambit init'
-  expect "no pin staging was tried" log_lacks 'helper pin'
+  expect "status followed by daemon stop" test "$(tail -n 2 "$LOG")" = "$(printf '%s\n' 'cli999 status' 'cli999 daemon stop')"
   new_env 46b
   put_user_data
   XENV=(KARAMBIT_STUB_FAIL=status)
   run_inst /bin/sh
   expect "status failed for another reason: exit 0" rc_zero
-  expect "conditional warning" out_line 'WARNING: a vault exists on this Mac and no installed Karambit approved this build.'
-  expect "conditional warning: the refusal" out_line 'If this is not the same release as before, Karambit refuses to open the vault.'
-  expect "conditional: the fix" out_line '  curl -fsSL https://karambit.carbonx1.in/install.sh | sh -s -- --version X'
+  expect "inconclusive check keeps the CLI" cmp -s "$BIN/karambit" "$STUBS/cli999"
+  expect "inconclusive check keeps the helper" cmp -s "$BIN/karambit-se-helper" "$STUBS/helper"
+  expect "inconclusive check installs the app" test -d "$APPS/Karambit.app"
+  expect "conditional warning" out_line "WARNING: 'karambit status' did not finish, so the installer could not check that Karambit on this Mac accepts this build."
+  expect "conditional: the fix is last" test "$(last_out_line)" = "Run 'karambit status'. If it says \"is not the pinned karambit\": uninstall this copy, install the version that you had before, then run 'karambit update'."
   expect "conditional: no ready line" lacks_text 'Karambit is ready'
   new_env 46c
   put_installed "$STUBS/cli999" "$APP999"
-  put_keys
+  put_vault
   XENV=(KARAMBIT_STUB_FAIL=status)
   run_inst /bin/sh --version 9.9.9
   expect "installed CLI, same binaries, status failed: exit 0" rc_zero
   expect "not ready" lacks_text 'Karambit is ready'
   expect "not the vault warning (the installed CLI was there)" lacks_text 'WARNING'
   expect "the next line asks for another status" out_line "Next: run 'karambit status' again. It did not finish (see the note above)."
+  end_case
+}
+
+case_47_update_without_vault() {
+  begin_case "update before init stages existing pins and skips an empty keys directory"
+  new_env 47
+  run_inst /bin/sh --version 9.9.8
+  expect "the first install succeeded" rc_zero
+  local keys="$H/.local/share/karambit/keys"
+  expect "status wrote the helper pin" test -f "$keys/helper.sha256"
+  expect "status wrote the daemon pin" test -f "$keys/daemon.sha256"
+  expect "no bio key" test ! -e "$keys/bio.key"
+  expect "no open key" test ! -e "$keys/open.key"
+
+  : > "$LOG"
+  XENV=(KARAMBIT_STUB_FAIL=helper)
+  run_inst /bin/sh --update
+  expect "staging refusal stops the update" rc_nonzero
+  expect "the old CLI is still installed" cmp -s "$BIN/karambit" "$STUBS/cli998"
+
+  : > "$LOG"
+  XENV=()
+  run_inst /bin/sh --update
+  expect "the update succeeded" rc_zero
+  expect "the old CLI stages before replacement, once" \
+    test "$(sed -E 's| --stage-daemon .* --stage-helper .*| --stage-daemon B --stage-helper B|' "$LOG")" = \
+      "$(printf '%s\n' 'cli998 helper pin --stage-daemon B --stage-helper B' 'cli999 daemon stop' 'cli999 status')"
+  expect "the CLI is now the 9.9.9 stub" cmp -s "$BIN/karambit" "$STUBS/cli999"
+  expect "next prune the staged pins" out_line 'Next: karambit helper pin'
+
+  new_env 47empty
+  put_installed "$STUBS/cli998" "$APP998"
+  mkdir -p "$H/.local/share/karambit/keys"
+  XENV=(KARAMBIT_STUB_FAIL=helper)
+  run_inst /bin/sh --update
+  expect "the update with no pins succeeded" rc_zero
+  expect "no staging or Touch ID calls" test "$(cat "$LOG")" = "$(printf '%s\n' 'cli999 daemon stop' 'cli999 status')"
+  expect "next init" out_line 'Next: karambit init --paper'
+  end_case
+}
+
+case_48_reinstall_before_init() {
+  begin_case "install over first-use pins after uninstall"
+  new_env 48
+  run_inst /bin/sh --version 9.9.8
+  expect "first install succeeded" rc_zero
+  run_inst /bin/sh --uninstall
+  expect "uninstall succeeded" rc_zero
+  expect "no CLI is installed" test ! -e "$BIN/karambit"
+  expect "uninstall kept the daemon pin" test -f "$H/.local/share/karambit/keys/daemon.sha256"
+  mkdir -p "$APPS"
+  cp -R "$APP998" "$APPS/Karambit.app"
+  echo "keep the old app" > "$APPS/Karambit.app/keep"
+  take_snap
+  : > "$LOG"
+  XENV=(KARAMBIT_STUB_PIN=mismatch)
+  run_inst /bin/sh
+  expect "different release refused" test "$RC" -eq 1
+  expect "the CLI was rolled back" test ! -e "$BIN/karambit"
+  expect "the helper was rolled back" test ! -e "$BIN/karambit-se-helper"
+  expect "the app and scratch home are unchanged" snap_same
+  expect "status followed by daemon stop" test "$(tail -n 2 "$LOG")" = "$(printf '%s\n' 'cli999 status' 'cli999 daemon stop')"
+  expect "no generic activation error" lacks_text 'the install step stopped'
+  expect "no init hint" lacks_text 'karambit init --paper'
+  expect "no staging" log_lacks 'helper pin'
+  local refusal
+  refusal="$(cat <<'EOF'
+Karambit on this Mac trusts another build, and it refuses this one. Nothing was installed.
+Install the version that you had before, then update it (Touch ID):
+  curl -fsSL https://karambit.carbonx1.in/install.sh | sh -s -- --version X
+  karambit update
+X is that version ('--uninstall' printed it). If you do not know it, try the releases one at a time.
+The installer keeps a build only when Karambit accepts it.
+A copy built from source cannot be downloaded again. Then only its own two binaries are accepted.
+Do not run 'karambit helper pin'. It needs an installed build that is trusted.
+EOF
+)"
+  expect "the exact refusal block is last" test "$(tail -n 8 "$CASE_DIR/out")" = "$refusal"
+  XENV=()
+  run_inst /bin/sh --version 9.9.8
+  expect "trusted release installed" rc_zero
+  expect "no warning" lacks_text 'WARNING'
+  expect "next init" out_line 'Next: karambit init --paper'
+  expect "init explanation is last" test "$(last_out_line)" = 'It makes the vault and a paper backup key (Touch ID).'
   end_case
 }
 
@@ -1726,6 +1865,8 @@ case_43_uninstall_with_vault
 case_44_uninstall_without_vault
 case_45_vault_without_cli_build_matches
 case_46_vault_without_cli_build_differs
+case_47_update_without_vault
+case_48_reinstall_before_init
 
 echo
 echo "$PASSED passed, $FAILED failed"

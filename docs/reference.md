@@ -474,20 +474,20 @@ the app is not installed, `update` does not add it. There is no automatic update
 check. No other command contacts the network for updates.
 
 Activation (`scripts/activate.sh`) is one script. `./install.sh` and the release installer both run
-it. When an installed `karambit` and the vault `keys` directory exist, the installed (trusted)
-`karambit` stages the pins of the new binaries with `karambit helper pin --stage-daemon ...
---stage-helper ...`. This asks for Touch ID, is human-only, and the daemon hashes the files itself.
+it. With an installed CLI, activation requires staging before replacing a pinned pair or updating
+an initialized vault. Status can pin the pair before init. The installed CLI stages the pins with `karambit helper pin --stage-daemon ... --stage-helper ...`. This asks for Touch ID, is human-only, and the daemon hashes the files itself.
 Only when staging succeeds are the binaries replaced; if it fails, nothing is replaced. Identical
 binaries need no staging. Then activation stops the daemon, which ends active temporary access,
 including YOLO. The staged pins are the old and the new hashes together: the old binaries stay
 trusted until you run `karambit helper pin` (Touch ID), and activation prints that as the next step.
-On a Mac with no vault it prints `Next: karambit init --paper`.
+If the vault is uninitialized and activation has no pin staging or trust warning to report, it prints
+`Next: karambit init --paper`.
 
-With a vault and no installed `karambit` (for example after `--uninstall`), there is no trusted pair
-to stage the pins. Activation then trusts only the new `karambit status`: it prints
-`Next: nothing. Karambit is ready` when `status` finishes. When `status` refuses the new build, it
-prints a warning, `--version X` for the install of the version you had before, and `karambit update`.
-Do not run `karambit helper pin` in that state. It needs an installed build that the vault trusts.
+When pins or an initialized vault exist and no CLI was installed, activation runs the new
+`karambit status` before replacing the app. If Karambit refuses the build, activation removes
+the new CLI and helper and leaves the app in place. Install the version you had before with
+`--version X`, then run `karambit update`. If the check fails for another reason, the files stay
+installed and the installer prints a warning.
 
 ### Uninstall
 
@@ -520,12 +520,10 @@ The uninstall keeps all user data, and it prints which of these exist: the vault
 the secrets. When Karambit is not installed, it says so and changes nothing.
 
 If you built Karambit from source and you want to use the vault again, do not uninstall. No release
-has the same bytes as your build, so no release can match the pins. When the keys folder of the
-vault exists, the uninstall also prints the version that it removed and
-the command to install that version again (`... | sh -s -- --version X`), then `karambit update`. The
-vault trusts the removed build. A different build cannot open the vault until an installed, trusted
-build approves it. A release of one version is always the same bytes, so installing that version
-again matches the pins. `karambit update` then stages the pins of the newer build (Touch ID).
+has the same bytes as your build, so no release can match the pins. When pins or an initialized
+vault exist, the uninstall reports the removed version and how to reinstall the trusted build.
+Install the removed version first. After reinstalling,
+`karambit update` stages the pins of the newer build (Touch ID).
 
 `./install.sh --dist DIR` builds and signs as usual, writes the release files into `DIR` and
 installs nothing. The release workflow uses it; see [releasing.md](releasing.md). What the checks do

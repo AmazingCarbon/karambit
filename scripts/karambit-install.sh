@@ -604,21 +604,27 @@ print_data() {
   fi
 }
 
-# print_vault_note VERSION: say that the vault trusts the build that was removed. The vault
-# keeps SHA-256 pins of the binaries, and a new build can only be added by an installed,
-# trusted build. A release of one version is always the same bytes. VERSION may be empty.
-print_vault_note() {
-  if [ ! -d "$KDIR/keys" ]; then return 0; fi
-  if [ -z "$1" ]; then
-    say "Your vault trusts the Karambit build that you removed. A different build cannot open it."
+# Mirrors Paths::initialized in crates/core/src/store.rs.
+# Keep this check in both standalone installer scripts.
+vault_initialized() {
+  [ -e "$1/keys/bio.key" ] && [ -e "$1/keys/open.key" ]
+}
+
+# Status can pin the pair before init.
+has_trust_state() {
+  [ -e "$1/keys/helper.sha256" ] || [ -e "$1/keys/daemon.sha256" ] || vault_initialized "$1"
+}
+
+# Show how to restore trust after uninstall. The removed version may be unknown.
+print_trust_note() {
+  if ! has_trust_state "$KDIR"; then return 0; fi
+  say "Karambit on this Mac accepts only builds that it trusts. To use it here again, install the version that you removed first, then update:"
+  if [ -n "$1" ]; then
+    say "  curl -fsSL https://karambit.carbonx1.in/install.sh | sh -s -- --version $1"
+    say "  karambit update"
+  else
     say "Install the same version again first, then run 'karambit update'."
-    say "This works when the removed copy came from a release. A copy built from source cannot be downloaded again."
-    return 0
   fi
-  say "Your vault trusts the Karambit build that you removed ($1). A different build cannot open it."
-  say "To use the vault again later, install that same version first, then update:"
-  say "  curl -fsSL https://karambit.carbonx1.in/install.sh | sh -s -- --version $1"
-  say "  karambit update"
   say "This works when the removed copy came from a release. A copy built from source cannot be downloaded again."
 }
 
@@ -737,7 +743,7 @@ uninstall_main() {
   say ""
   say "Karambit is removed."
   print_data
-  print_vault_note "$U_VER"
+  print_trust_note "$U_VER"
   say "To install again: curl -fsSL https://karambit.carbonx1.in/install.sh | sh"
   exit 0
 }
@@ -923,9 +929,6 @@ main() {
   # The --cli, --helper and --app values stay absolute: they come later in the list.
   RC=0
   (cd "$ROOT" && /bin/sh ./activate.sh "$@") || RC=$?
-  if [ "$RC" != 0 ]; then
-    err_line "the install step stopped (exit $RC). Read the messages above."
-  fi
   exit "$RC"
 }
 
