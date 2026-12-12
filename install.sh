@@ -217,4 +217,6 @@ fi
 # Activation (pin staging, install, daemon stop, PATH note) is shared with the release installer.
 set -- --cli "$TARGET/release/karambit" --helper "$PWD/$HELPER" --bin-dir "$BIN" --app-dir "$APPS"
 if [ "$CLI_ONLY" = 0 ]; then set -- "$@" --app "$APP"; fi
+# A source build verifies nothing. activate.sh shows this variable when it is set.
+unset KARAMBIT_INSTALL_VERIFIED
 /bin/sh scripts/activate.sh "$@"

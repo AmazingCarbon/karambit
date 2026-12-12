@@ -112,6 +112,51 @@ if ! /usr/bin/codesign --verify --deep --strict "$APP" >/dev/null 2>&1; then
   die "the app bundle does not pass codesign --verify --deep --strict: $APP"
 fi
 
+# The release installer and the uninstall refuse files that fail the checks below. So a release
+# must never hold such files. These two values must equal the build settings:
+#   MIN_MACOS: minimumSystemVersion in app/src-tauri/tauri.conf.json and the .macOS(.v13)
+#              platform in se-helper/Package.swift
+#   APP_ID:    identifier in app/src-tauri/tauri.conf.json
+MIN_MACOS=13.0
+APP_ID=dev.local.karambit
+
+# check_ident FILE NAME: the code signing identifier is NAME or NAME-<hex digits>.
+# A real build gets an identifier such as karambit-<40 hex digits> from codesign.
+check_ident() {
+  /usr/bin/codesign -dv "$1" 2>&1 | /usr/bin/grep -Eq "^Identifier=$2(-[0-9a-f]+)?\$"
+}
+if ! check_ident "$CLI" karambit; then
+  die "the code signing identifier of --cli must be karambit or karambit-<hex digits>: $CLI"
+fi
+if ! check_ident "$HELPER" karambit-se-helper; then
+  die "the code signing identifier of --helper must be karambit-se-helper or karambit-se-helper-<hex digits>: $HELPER"
+fi
+
+APP_PLIST="$APP/Contents/Info.plist"
+if [ ! -f "$APP_PLIST" ] || [ -L "$APP_PLIST" ]; then die "the app bundle has no regular file Contents/Info.plist: $APP"; fi
+APP_ID_GOT="$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$APP_PLIST" 2>/dev/null)" || APP_ID_GOT=""
+if [ "$APP_ID_GOT" != "$APP_ID" ]; then
+  die "the bundle identifier of the app is \"$APP_ID_GOT\", it must be $APP_ID"
+fi
+
+# The minimum macOS version of each binary (the minos value of vtool) must not be higher than
+# MIN_MACOS. A binary that needs a newer macOS would not start on a supported Mac.
+if [ ! -x /usr/bin/vtool ]; then
+  die "vtool is not installed. The Xcode command line tools provide it (run: xcode-select --install)."
+fi
+for f in "$CLI" "$HELPER" "$APP/Contents/MacOS/karambit-gui"; do
+  BUILD_INFO="$(/usr/bin/vtool -show-build "$f" 2>/dev/null)" || die "vtool cannot read the build settings of $f"
+  MINOS_BAD="$(printf '%s\n' "$BUILD_INFO" | /usr/bin/awk -v max="$MIN_MACOS" '
+    function tri(v,   a) { split(v, a, "."); return (a[1] + 0) * 1000000 + (a[2] + 0) * 1000 + (a[3] + 0) }
+    $1 == "minos" { seen = 1; if (tri($2) > tri(max)) bad = bad " " $2 }
+    END { if (!seen) print "none"; else print bad }')"
+  case "$MINOS_BAD" in
+    none) die "vtool shows no minimum macOS version (minos) for $f" ;;
+    "") ;;
+    *) die "$f needs macOS$MINOS_BAD or newer. The minimum is $MIN_MACOS." ;;
+  esac
+done
+
 # --- Stage, then pack. The stage directory is removed on every exit. ---
 TOP="karambit-$VERSION-macos-arm64"
 STAGE=""

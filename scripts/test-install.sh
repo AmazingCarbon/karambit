@@ -10,6 +10,10 @@
 # The binaries are small C stubs. They are never real Karambit binaries.
 #
 # Usage: bash scripts/test-install.sh
+#        bash scripts/test-install.sh --transcript
+# --transcript runs only the setup and one fresh install (the script text on stdin of sh,
+# as `curl | sh` does). It prints what the install wrote, with the scratch home as $HOME.
+# That text is for the documentation. No test case runs.
 set -u
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
@@ -17,15 +21,34 @@ INSTALL="$REPO/scripts/karambit-install.sh"
 ACTIVATE="$REPO/scripts/activate.sh"
 PACK="$REPO/scripts/pack-release.sh"
 
+TRANSCRIPT=0
+case "${1:-}" in
+  "") ;;
+  --transcript) TRANSCRIPT=1 ;;
+  *) echo "usage: bash scripts/test-install.sh [--transcript]" >&2; exit 2 ;;
+esac
+
 for tool in cc codesign tar shasum; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "test-install.sh: $tool is needed (install the Xcode command line tools)" >&2
     exit 1
   fi
 done
+if [ ! -x /usr/bin/vtool ]; then
+  echo "test-install.sh: /usr/bin/vtool is needed (install the Xcode command line tools)" >&2
+  exit 1
+fi
 
-SCRATCH="$(mktemp -d)" || exit 1
-cleanup() { rm -rf "$SCRATCH"; }
+# The scratch directory has a physical path (no symlink). ps prints the physical path of a
+# running program, and the uninstall compares it with the install path.
+SCRATCH="$(cd "$(mktemp -d)" && pwd -P)" || exit 1
+BG_PIDS=""
+stop_bg() {  # stop the background stub processes of the "app is open" case
+  local pid
+  for pid in $BG_PIDS; do kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; done
+  BG_PIDS=""
+}
+cleanup() { stop_bg; rm -rf "$SCRATCH"; }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -167,6 +190,10 @@ write_stub_source() {
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+#ifndef STUB_BANNER
+#define STUB_BANNER "karambit"
+#endif
 #ifndef STUB_NAME
 #define STUB_NAME "stub"
 #endif
@@ -175,13 +202,18 @@ write_stub_source() {
 #endif
 /* A stand-in for a Karambit binary. It opens nothing except the log file it is told to use.
    --version prints the version and is not logged (the installer calls it to read the
-   installed version). Any other call is logged as: NAME ARG1 ARG2 ... */
+   installed version). "sleep" waits 60 seconds (the "app is open" case kills it). "status"
+   prints one line. Any other call is logged as: NAME ARG1 ARG2 ... */
 int main(int argc, char **argv) {
   const char *log;
   const char *fail;
   int i;
   if (argc > 1 && strcmp(argv[1], "--version") == 0) {
-    printf("karambit %s\n", STUB_VERSION);
+    printf("%s %s\n", STUB_BANNER, STUB_VERSION);
+    return 0;
+  }
+  if (argc > 1 && strcmp(argv[1], "sleep") == 0) {
+    sleep(60);
     return 0;
   }
   log = getenv("KARAMBIT_STUB_LOG");
@@ -199,30 +231,47 @@ int main(int argc, char **argv) {
   }
   fail = getenv("KARAMBIT_STUB_FAIL");
   if (fail != NULL && argc > 1 && strcmp(fail, argv[1]) == 0) return 1;
+  if (argc > 1 && strcmp(argv[1], "status") == 0) printf("stub status: all good\n");
   return 0;
 }
 EOF
 }
 
+# Real builds get identifiers such as karambit-<40 hex digits> from codesign.
+ID_CLI="karambit-55554944260b3d66daaa35349a9381449ad72574"
+ID_HELPER="karambit-se-helper-55554944e5208220f7b83fe59a7f0fec9912cb05"
+
 # build_stub OUT NAME VERSION [nosign]: sign as install.sh does, unless nosign.
 # (cc signs ad hoc on Apple Silicon, but without the hardened runtime flag.)
+# A NAME that starts with cli gets the CLI identifier, helper the helper identifier.
+# Environment of the call: STUB_MIN (minimum macOS, default 13.0), STUB_IDENT (another
+# identifier), STUB_BANNER_TEXT (the first word that --version prints).
 build_stub() {
-  cc -o "$1" "-DSTUB_NAME=\"$2\"" "-DSTUB_VERSION=\"$3\"" "$SCRATCH/stub.c" || die "cc failed for $1"
+  local ident=""
+  case "$2" in
+    cli*) ident="$ID_CLI" ;;
+    helper*) ident="$ID_HELPER" ;;
+  esac
+  if [ -n "${STUB_IDENT:-}" ]; then ident="$STUB_IDENT"; fi
+  cc "-mmacosx-version-min=${STUB_MIN:-13.0}" -o "$1" "-DSTUB_NAME=\"$2\"" "-DSTUB_VERSION=\"$3\"" \
+    "-DSTUB_BANNER=\"${STUB_BANNER_TEXT:-karambit}\"" "$SCRATCH/stub.c" || die "cc failed for $1"
   if [ "${4:-}" != nosign ]; then
-    codesign --force --sign - --options runtime "$1" >/dev/null 2>&1 || die "codesign failed for $1"
+    codesign --force --sign - --options runtime ${ident:+--identifier "$ident"} "$1" >/dev/null 2>&1 || die "codesign failed for $1"
   fi
 }
 
-# make_app DIR GUI_STUB HELPER_STUB: a fake Karambit.app, sealed as install.sh does.
+# make_app DIR GUI_STUB HELPER_STUB [BUNDLE_ID]: a fake Karambit.app, sealed as install.sh does.
+# The default bundle identifier is the real one (APP_ID_REAL).
+APP_ID_REAL="dev.local.karambit"
 make_app() {
   mkdir -p "$1/Contents/MacOS"
-  cat > "$1/Contents/Info.plist" <<'EOF'
+  cat > "$1/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>CFBundleExecutable</key><string>karambit-gui</string>
-  <key>CFBundleIdentifier</key><string>test.karambit.fakeapp</string>
+  <key>CFBundleIdentifier</key><string>${4:-$APP_ID_REAL}</string>
   <key>CFBundleName</key><string>Karambit</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleVersion</key><string>1</string>
@@ -269,6 +318,13 @@ setup() {
   if codesign -dv "$STUBS/cli999_fakeflag" 2>&1 | grep -Eq '^CodeDirectory .*flags=0x[0-9a-fA-F]+\([^)]*runtime[^)]*\)'; then die "the fakeflag stub has the runtime flag"; fi
   build_stub "$STUBS/helper" helper 0
   build_stub "$STUBS/helper_other" helper_other 0
+  # Stubs that the uninstall and the pack checks must refuse.
+  STUB_IDENT="other-tool-id" build_stub "$STUBS/cli999_badid" cli999 9.9.9
+  STUB_IDENT="other-tool-id" build_stub "$STUBS/helper_badid" helper 0
+  STUB_BANNER_TEXT="other-tool" build_stub "$STUBS/cli999_otherbanner" cli999 9.9.9
+  STUB_MIN="14.0" build_stub "$STUBS/cli999_min14" cli999 9.9.9
+  STUB_MIN="14.0" build_stub "$STUBS/helper_min14" helper 0
+  STUB_MIN="14.0" build_stub "$STUBS/gui999_min14" gui999 9.9.9
   build_stub "$STUBS/gui998" gui998 9.9.8
   build_stub "$STUBS/gui999" gui999 9.9.9
   mkdir -p "$SCRATCH/app998" "$SCRATCH/app999"
@@ -352,8 +408,10 @@ case_01_fresh_install() {
     expect "log: daemon stop" log_has '^cli999 daemon stop$'
     expect "log: status" log_has '^cli999 status$'
     expect "log: no helper pin" log_lacks 'helper pin'
-    expect "output: checksum ok" has_text 'checksum ok'
-    expect "output: provenance not verified" has_text 'provenance: NOT verified'
+    expect "output: checksum ok" has_out 'checksum    ok (SHA-256 from the release)'
+    expect "output: provenance not verified" has_out 'provenance  NOT verified: gh is not installed. Only the checksum was checked.'
+    expect "output: contents ok" has_out 'contents    ok (regular files and folders only, all in one folder)'
+    expect "output: signatures ok" has_out 'signatures  ok (ad hoc, hardened runtime; not notarized)'
     expect "output: next step init" has_text 'Next: karambit init --paper'
     end_case
   done
@@ -537,7 +595,7 @@ case_12_platform() {
   expect "Linux: message has macOS" has_text 'macOS'
   expect "Linux: snapshot unchanged" snap_same
   new_env 12b
-  XENV=("KARAMBIT_INSTALL_TEST_PLATFORM=Darwin x86_64")
+  XENV=("KARAMBIT_INSTALL_TEST_PLATFORM=Darwin x86_64 14.0 0")
   take_snap
   run_inst /bin/sh
   expect "Intel Mac: exit not 0" rc_nonzero
@@ -644,7 +702,7 @@ case_14_provenance() {
   run_inst /bin/sh
   expect "(a) exit 0" rc_zero
   expect "(a) CLI installed" cmp -s "$BIN/karambit" "$STUBS/cli999"
-  expect "(a) output: provenance: verified" has_text 'provenance: verified'
+  expect "(a) output: provenance verified" has_out 'provenance  verified with gh (release workflow of AmazingCarbon/karambit, tag v9.9.9)'
   for want in 'attestation verify' '--repo AmazingCarbon/karambit' \
     '--signer-workflow AmazingCarbon/karambit/.github/workflows/release.yml' \
     '--source-ref refs/tags/v9.9.9' '--deny-self-hosted-runners'; do
@@ -655,12 +713,13 @@ case_14_provenance() {
   run_inst /bin/sh
   expect "(b) exit 0" rc_zero
   expect "(b) CLI installed" cmp -s "$BIN/karambit" "$STUBS/cli999"
-  expect "(b) output: NOT verified" has_text 'NOT verified'
+  expect "(b) output: NOT verified" has_out 'provenance  NOT verified: gh is not signed in to github.com (run: gh auth login). Only the checksum was checked.'
   new_env 14c
   gh_env 1 0
   take_snap
   run_inst /bin/sh --require-provenance
   expect "(c) exit not 0" rc_nonzero
+  expect "(c) message: gh is not signed in" has_err '--require-provenance: gh is not signed in'
   expect "(c) snapshot unchanged" snap_same
   new_env 14d
   gh_env 0 1
@@ -673,6 +732,7 @@ case_14_provenance() {
   take_snap
   run_inst /bin/sh --require-provenance
   expect "(e) exit not 0" rc_nonzero
+  expect "(e) message: gh is not installed" has_err '--require-provenance: gh is not installed'
   expect "(e) snapshot unchanged" snap_same
   end_case
 }
@@ -846,7 +906,673 @@ case_21_relative_paths() {
   end_case
 }
 
+# ---------------------------------------------------------------- cases for the output
+
+ESC="$(printf '\033')"
+has_esc() { LC_ALL=C grep -q "$ESC" "$CASE_DIR/out" "$CASE_DIR/err"; }
+no_esc() { ! has_esc; }
+# The last line of stdout that is not empty.
+last_out_line() { awk 'NF { l = $0 } END { print l }' "$CASE_DIR/out"; }
+last_line_is_next_block() {
+  case "$(last_out_line)" in
+    "It makes the vault"*|"Next:"*|"The old binaries stay"*) return 0 ;;
+  esac
+  return 1
+}
+out_line() { grep -qxF -- "$1" "$CASE_DIR/out"; }
+
+case_22_stdin_install() {
+  local sh
+  for sh in /bin/sh /bin/bash /bin/dash; do
+    begin_case "fresh install with the script on stdin (curl | sh), run by $sh"
+    new_env "22_$(basename "$sh")"
+    STDIN_FILE="$INSTALL"
+    run_env "$sh"
+    STDIN_FILE=/dev/null
+    expect "stderr has the TEST MODE line" has_err 'TEST MODE: release files come from the local directory'
+    expect "exit 0" rc_zero
+    expect "the CLI is installed" cmp -s "$BIN/karambit" "$STUBS/cli999"
+    expect "the app is installed" test -d "$APPS/Karambit.app"
+    expect "first line: the installer title" test "$(sed -n 1p "$CASE_DIR/out")" = 'Karambit installer (macOS on Apple Silicon)'
+    expect "step 1 header" out_line '[1/4] Find the release'
+    expect "step 2 header" out_line '[2/4] Download'
+    expect "step 3 header" out_line '[3/4] Verify'
+    expect "step 4 header" out_line '[4/4] Install'
+    expect "latest release line" out_line '      latest release: 9.9.9'
+    expect "installed line" out_line '      installed: none'
+    expect "tarball name line" out_line "      $TAR9"
+    expect "checksum line" out_line '      checksum    ok (SHA-256 from the release)'
+    expect "provenance line" out_line '      provenance  NOT verified: gh is not installed. Only the checksum was checked.'
+    expect "contents line" out_line '      contents    ok (regular files and folders only, all in one folder)'
+    expect "signatures line" out_line '      signatures  ok (ad hoc, hardened runtime; not notarized)'
+    expect "status check line" out_line 'Check: karambit status'
+    expect "status output is indented" out_line '  stub status: all good'
+    expect "final block: title" out_line 'Karambit 9.9.9 is installed.'
+    expect "final block: CLI" out_line "  CLI      $BIN/karambit"
+    expect "final block: helper" out_line "  helper   $BIN/karambit-se-helper"
+    expect "final block: app" out_line "  app      $APPS/Karambit.app"
+    expect "final block: verified" out_line '  verified checksum yes, provenance no (gh is not installed), signatures yes'
+    expect "the Next block is last" last_line_is_next_block
+    expect "the last line is the init explanation" test "$(last_out_line)" = 'It makes the vault and a paper backup key (Touch ID).'
+    expect "no ESC byte without a terminal" no_esc
+    end_case
+  done
+}
+
+case_23_flags_through_stdin() {
+  begin_case "flags through 'sh -s --' with the script on stdin"
+  new_env 23a
+  STDIN_FILE="$INSTALL"
+  take_snap
+  run_env /bin/sh -s -- --check
+  STDIN_FILE=/dev/null
+  expect "--check: exit 0" rc_zero
+  expect "--check: one line on stdout" test "$(wc -l < "$CASE_DIR/out" | tr -d ' ')" = 1
+  expect "--check: the line says not installed" has_out 'karambit: not installed; the latest release is 9.9.9'
+  expect "--check: snapshot unchanged" snap_same
+  expect "--check: no ESC byte" no_esc
+  new_env 23b
+  STDIN_FILE="$INSTALL"
+  run_env /bin/dash -s -- --cli-only
+  STDIN_FILE=/dev/null
+  expect "--cli-only under dash: exit 0" rc_zero
+  expect "--cli-only under dash: the CLI is installed" cmp -s "$BIN/karambit" "$STUBS/cli999"
+  expect "--cli-only under dash: no app" test ! -e "$APPS/Karambit.app"
+  expect "--cli-only under dash: no app line in the final block" lacks_text '  app      '
+  new_env 23c
+  STDIN_FILE="$INSTALL"
+  run_env /bin/sh -s -- --version 9.9.8
+  STDIN_FILE=/dev/null
+  expect "--version 9.9.8: exit 0" rc_zero
+  expect "--version 9.9.8: the 9.9.8 CLI is installed" cmp -s "$BIN/karambit" "$STUBS/cli998"
+  expect "--version 9.9.8: step 1 line" out_line '      release 9.9.8 (asked for with --version)'
+  end_case
+}
+
+case_24_path_note() {
+  local shell_value
+  begin_case "the PATH note follows the login shell"
+  new_env 24a
+  XENV=("SHELL=/bin/zsh")
+  run_inst /bin/sh
+  expect "zsh: exit 0" rc_zero
+  expect "zsh: note" has_out "note: $BIN is not on your PATH, so the shell will not find 'karambit' yet."
+  expect "zsh: file" out_line 'Add this line to ~/.zshrc, then open a new terminal:'
+  expect "zsh: line" out_line "  export PATH=\"$BIN:\$PATH\""
+  expect "zsh: full path" out_line 'Or use the full path now:'
+  expect "zsh: full path command" out_line "  \"$BIN/karambit\" init --paper"
+  new_env 24b
+  XENV=("SHELL=/bin/bash")
+  run_inst /bin/sh
+  expect "bash: file" out_line 'Add this line to ~/.bash_profile, then open a new terminal:'
+  expect "bash: line" out_line "  export PATH=\"$BIN:\$PATH\""
+  new_env 24c
+  XENV=("SHELL=/usr/local/bin/fish")
+  run_inst /bin/sh
+  expect "fish: text" out_line 'Run this command once, then open a new terminal:'
+  expect "fish: line" out_line "  fish_add_path \"$BIN\""
+  expect "fish: no export line" lacks_text 'export PATH='
+  # An empty SHELL stands for an unset one: bash (the sh of macOS) sets an unset SHELL itself.
+  new_env 24d
+  XENV=("SHELL=")
+  run_inst /bin/sh
+  expect "empty SHELL: text" out_line "Add $BIN to the PATH of your shell, then open a new terminal."
+  expect "empty SHELL: full path" out_line "  \"$BIN/karambit\" init --paper"
+  new_env 24g
+  XENV=("SHELL=/bin/tcsh")
+  run_inst /bin/sh
+  expect "other shell: text" out_line "Add $BIN to the PATH of your shell, then open a new terminal."
+  new_env 24e
+  XENV=("SHELL=/bin/zsh" "PATH=$BIN:/usr/bin:/bin")
+  run_inst /bin/sh
+  expect "on PATH: exit 0" rc_zero
+  expect "on PATH: no note" lacks_text 'is not on your PATH'
+  expect "on PATH: no full path hint" lacks_text 'Or use the full path now'
+  expect "on PATH: the final block is still there" has_out 'Karambit 9.9.9 is installed.'
+  new_env 24f
+  XENV=("SHELL=/bin/zsh" "KARAMBIT_BIN_DIR=$H/.local/bin")
+  run_inst /bin/sh
+  # shellcheck disable=SC2016  # the literal $HOME is the expected text
+  shell_value='  export PATH="$HOME/.local/bin:$PATH"'
+  expect "default folder: the note shows the literal \$HOME" out_line "$shell_value"
+  expect "default folder: the final block shows the real path" out_line "  CLI      $H/.local/bin/karambit"
+  end_case
+}
+
+case_25_next_line() {
+  begin_case "the Next line"
+  new_env 25a
+  run_inst /bin/sh
+  expect "fresh: next init" out_line 'Next: karambit init --paper'
+  expect "fresh: init explanation" out_line 'It makes the vault and a paper backup key (Touch ID).'
+  new_env 25b
+  put_installed "$STUBS/cli998" "$APP998"
+  put_keys
+  XENV=("SHELL=/bin/zsh")
+  run_inst /bin/sh
+  expect "staged pins: next helper pin" out_line 'Next: karambit helper pin'
+  expect "staged pins: explanation" out_line 'The old binaries stay on the trusted list until you run it (Touch ID). Run it from a plain terminal, not from an agent.'
+  expect "staged pins: the last line is the explanation" last_line_is_next_block
+  expect "staged pins: the full path hint names helper pin" out_line "  \"$BIN/karambit\" helper pin"
+  new_env 25c
+  put_installed "$STUBS/cli999" "$APP999"
+  put_keys
+  run_inst /bin/sh --version 9.9.9
+  expect "vault and same binaries: next nothing" out_line 'Next: nothing. Karambit is ready (try: karambit status).'
+  expect "vault and same binaries: no init line" lacks_text 'karambit init'
+  expect "vault and same binaries: no pin line" lacks_text 'helper pin'
+  end_case
+}
+
+case_26_verified_line() {
+  begin_case "the verified line of the final block"
+  make_fake_gh
+  new_env 26a
+  run_inst /bin/sh
+  expect "installer, no gh: verified line" out_line '  verified checksum yes, provenance no (gh is not installed), signatures yes'
+  new_env 26b
+  gh_env 0 0
+  run_inst /bin/sh
+  expect "installer, gh ok: verified line" out_line '  verified checksum yes, provenance yes, signatures yes'
+  new_env 26c
+  gh_env 1 0
+  run_inst /bin/sh
+  expect "installer, gh not signed in: verified line" out_line '  verified checksum yes, provenance no (gh is not signed in), signatures yes'
+  new_env 26d
+  run_env /bin/sh "$ACTIVATE" --cli "$STUBS/cli999" --helper "$STUBS/helper" --bin-dir "$BIN" --app-dir "$APPS"
+  expect "activate.sh alone: exit 0" rc_zero
+  expect "activate.sh alone: final block" out_line 'Karambit 9.9.9 is installed.'
+  expect "activate.sh alone: no verified line" test -z "$(grep '^  verified ' "$CASE_DIR/out")"
+  new_env 26e
+  XENV=("KARAMBIT_INSTALL_VERIFIED=ok$(printf '\033[31m')red")
+  run_env /bin/sh "$ACTIVATE" --cli "$STUBS/cli999" --helper "$STUBS/helper" --bin-dir "$BIN" --app-dir "$APPS"
+  expect "control characters in the variable are dropped" out_line '  verified ok31mred'
+  expect "no ESC byte in the output" no_esc
+  end_case
+}
+
+case_27_status_failure() {
+  begin_case "a failed 'karambit status' does not fail the install"
+  new_env 27
+  XENV=(KARAMBIT_STUB_FAIL=status)
+  run_inst /bin/sh
+  expect "exit 0" rc_zero
+  expect "the CLI is installed" cmp -s "$BIN/karambit" "$STUBS/cli999"
+  expect "the note names the exit code" out_line "note: 'karambit status' did not finish (exit 1). The files are installed."
+  expect "the final block follows" out_line 'Karambit 9.9.9 is installed.'
+  end_case
+}
+
+case_28_machine_checks() {
+  local row name plat text
+  begin_case "machine checks with the platform hook"
+  for row in \
+    "linux|Linux x86_64|Karambit runs on macOS on Apple Silicon only. This system is Linux. Linux and Windows are on the roadmap." \
+    "intel|Darwin x86_64 14.0 0|On an Intel Mac, build from source: https://github.com/AmazingCarbon/karambit#build-from-source" \
+    "old|Darwin arm64 12.7|Karambit needs macOS 13.0 or newer. This Mac has macOS 12.7." \
+    "root|Darwin arm64 14.0 0 0|do not run this installer as root or with sudo."; do
+    name="${row%%|*}"
+    row="${row#*|}"
+    plat="${row%%|*}"
+    text="${row#*|}"
+    new_env "28_$name"
+    XENV=("KARAMBIT_INSTALL_TEST_PLATFORM=$plat")
+    take_snap
+    run_inst /bin/sh
+    expect "$name: exit 1" test "$RC" -eq 1
+    expect "$name: the message" has_err "$text"
+    expect "$name: the error line has the prefix" has_err 'karambit-install: error: '
+    expect "$name: Nothing was installed" has_err 'Nothing was installed.'
+    expect "$name: it stops before step 1 (no network use)" lacks_text '[1/4]'
+    expect "$name: snapshot unchanged" snap_same
+  done
+  new_env 28_old_fix
+  XENV=("KARAMBIT_INSTALL_TEST_PLATFORM=Darwin arm64 12.7")
+  run_inst /bin/sh
+  expect "old macOS: the fix line" has_err '  fix: update macOS, then run the installer again.'
+  new_env 28_linux_dash
+  XENV=("KARAMBIT_INSTALL_TEST_PLATFORM=Linux x86_64")
+  take_snap
+  run_inst /bin/dash
+  expect "Linux under dash: exit 1" test "$RC" -eq 1
+  expect "Linux under dash: the message" has_err 'This system is Linux.'
+  expect "Linux under dash: snapshot unchanged" snap_same
+  new_env 28_rosetta
+  XENV=("KARAMBIT_INSTALL_TEST_PLATFORM=Darwin x86_64 14.0 1")
+  run_inst /bin/sh
+  expect "Rosetta: exit 0" rc_zero
+  expect "Rosetta: the CLI is installed" cmp -s "$BIN/karambit" "$STUBS/cli999"
+  expect "Rosetta: the note" out_line 'note: this shell runs under Rosetta. The install is the native arm64 build.'
+  new_env 28_rosetta_check
+  XENV=("KARAMBIT_INSTALL_TEST_PLATFORM=Darwin x86_64 14.0 1")
+  run_inst /bin/sh --check
+  expect "Rosetta with --check: exit 0" rc_zero
+  expect "Rosetta with --check: still one line on stdout" test "$(wc -l < "$CASE_DIR/out" | tr -d ' ')" = 1
+  new_env 28_min
+  XENV=("KARAMBIT_INSTALL_TEST_PLATFORM=Darwin arm64 13.0")
+  run_inst /bin/sh
+  expect "macOS 13.0: exit 0" rc_zero
+  expect "macOS 13.0: the CLI is installed" cmp -s "$BIN/karambit" "$STUBS/cli999"
+  new_env 28_26
+  XENV=("KARAMBIT_INSTALL_TEST_PLATFORM=Darwin arm64 26.2")
+  run_inst /bin/sh
+  expect "macOS 26.2: exit 0" rc_zero
+  new_env 28_real
+  # No hook: the checks use the real values of this Mac.
+  run_inst /bin/sh --check
+  expect "no hook: the real Mac is accepted" rc_zero
+  end_case
+}
+
+# data_snap: the user data under the scratch home (paths and SHA-256 of the files).
+data_snap() {
+  (
+    cd "$H" || exit 1
+    /usr/bin/find .local/share Library 2>/dev/null | LC_ALL=C sort
+    /usr/bin/find .local/share Library -type f -exec shasum -a 256 {} + 2>/dev/null | LC_ALL=C sort
+  )
+}
+
+# install_full NAME [ARGS...]: a fresh scratch home with the 9.9.9 install; the stub log is
+# empty afterwards. It sets the data folders that the uninstall must keep.
+install_full() {
+  new_env "$1"
+  shift
+  run_inst /bin/sh "$@"
+  if [ "$RC" -ne 0 ]; then cat "$CASE_DIR/err" >&2; die "install for the uninstall test failed"; fi
+  : > "$LOG"
+}
+put_user_data() {
+  mkdir -p "$H/.local/share/karambit/keys" "$H/Library/Application Support/dev.local.karambit"
+  echo "key bytes" > "$H/.local/share/karambit/keys/k1"
+  echo "vault bytes" > "$H/.local/share/karambit/vault.db"
+  echo "app data" > "$H/Library/Application Support/dev.local.karambit/state"
+}
+
+case_29_uninstall_full() {
+  local data_before
+  begin_case "--uninstall: removes the three files and keeps the folders, other files and all data"
+  install_full 29a
+  put_user_data
+  echo "not karambit" > "$BIN/other-tool"
+  data_before="$(data_snap)"
+  run_inst /bin/sh --uninstall
+  expect "exit 0" rc_zero
+  expect "the CLI is gone" test ! -e "$BIN/karambit"
+  expect "the helper is gone" test ! -e "$BIN/karambit-se-helper"
+  expect "the app is gone" test ! -e "$APPS/Karambit.app"
+  expect "the bin folder is still there" test -d "$BIN"
+  expect "the app folder is still there" test -d "$APPS"
+  expect "the other file in the bin folder is still there" test "$(cat "$BIN/other-tool")" = "not karambit"
+  expect "the user data is byte-identical" test "$(data_snap)" = "$data_before"
+  expect "log: daemon stop ran (before the CLI was removed)" log_has '^cli999 daemon stop$'
+  expect "log: nothing else ran" test "$(wc -l < "$LOG" | tr -d ' ')" = 1
+  expect "title" test "$(sed -n 1p "$CASE_DIR/out")" = 'Karambit uninstall'
+  expect "step 1 header" out_line '[1/3] Check what is installed'
+  expect "step 2 header" out_line '[2/3] Stop the daemon'
+  expect "step 3 header" out_line '[3/3] Remove the files'
+  expect "step 1: CLI line" out_line "      CLI     $BIN/karambit (karambit 9.9.9)"
+  expect "step 1: helper line" out_line "      helper  $BIN/karambit-se-helper"
+  expect "step 1: app line" out_line "      app     $APPS/Karambit.app"
+  expect "step 3: removed app" out_line "      removed $APPS/Karambit.app"
+  expect "step 3: removed helper" out_line "      removed $BIN/karambit-se-helper"
+  expect "step 3: removed CLI" out_line "      removed $BIN/karambit"
+  expect "the daemon stop step comes before the removal lines" test "$(grep -n '^\[2/3\]' "$CASE_DIR/out" | cut -d: -f1)" -lt "$(grep -n '^      removed ' "$CASE_DIR/out" | head -1 | cut -d: -f1)"
+  expect "output: Karambit is removed." out_line 'Karambit is removed.'
+  expect "output: data heading" out_line 'Your data was NOT removed:'
+  expect "output: the vault folder" has_out "  $H/.local/share/karambit   (vault, keys, pins, configuration, audit log)"
+  expect "output: the app data folder" has_out "  $H/Library/Application Support/dev.local.karambit   (app data)"
+  expect "output: install again" out_line 'To install again: curl -fsSL https://karambit.carbonx1.in/install.sh | sh'
+  expect "no ESC byte" no_esc
+  end_case
+}
+
+case_30_uninstall_cli_only() {
+  begin_case "--uninstall after a CLI-only install"
+  install_full 30 --cli-only
+  run_inst /bin/sh --uninstall
+  expect "exit 0" rc_zero
+  expect "the CLI is gone" test ! -e "$BIN/karambit"
+  expect "the helper is gone" test ! -e "$BIN/karambit-se-helper"
+  expect "the app line says not installed" out_line '      app     not installed'
+  expect "output: Karambit is removed." out_line 'Karambit is removed.'
+  expect "output: no data folder" out_line 'No Karambit data folder was found.'
+  end_case
+}
+
+case_31_uninstall_nothing_installed() {
+  begin_case "--uninstall with nothing installed changes nothing"
+  new_env 31
+  put_user_data
+  take_snap
+  run_inst /bin/sh --uninstall
+  expect "exit 0" rc_zero
+  expect "message" has_out "Karambit is not installed in $BIN or $APPS. Nothing to remove."
+  expect "the data block" out_line 'Your data was NOT removed:'
+  expect "snapshot unchanged" snap_same
+  expect "no stub call" test ! -s "$LOG"
+  end_case
+}
+
+case_32_uninstall_daemon_stop_fails() {
+  begin_case "--uninstall: a failed daemon stop removes nothing"
+  install_full 32
+  XENV=(KARAMBIT_STUB_FAIL=daemon)
+  take_snap
+  run_inst /bin/sh --uninstall
+  expect "exit 1" test "$RC" -eq 1
+  expect "snapshot unchanged" snap_same
+  expect "log: daemon stop was called" log_has '^cli999 daemon stop$'
+  expect "error text" has_err 'cannot stop the Karambit daemon (exit 1).'
+  expect "fix text" has_err '  fix: run the uninstall from a plain terminal, not from an agent or an SSH session.'
+  expect "Nothing was removed." has_err 'Nothing was removed.'
+  end_case
+}
+
+# proof_case NAME MUTATION TEXT...: install, break one thing, run --uninstall. It must refuse
+# and change nothing. Every TEXT must be in the output.
+proof_case() {
+  local name="$1" mutation="$2" text
+  shift 2
+  install_full "33_$name"
+  "$mutation"
+  take_snap
+  run_inst /bin/sh --uninstall
+  expect "$name: exit 1" test "$RC" -eq 1
+  expect "$name: snapshot unchanged" snap_same
+  expect "$name: Nothing was removed." has_err 'Nothing was removed.'
+  expect "$name: the daemon was not stopped" log_lacks 'daemon stop'
+  expect "$name: the manual command is shown" has_err 'remove them by hand'
+  for text in "$@"; do
+    expect "$name: message has: $text" has_err "$text"
+  done
+}
+mut_cli_symlink() { rm -f "$BIN/karambit"; ln -s "$STUBS/cli999" "$BIN/karambit"; }
+mut_cli_other_banner() { cp "$STUBS/cli999_otherbanner" "$BIN/karambit"; }
+mut_cli_bad_id() { cp "$STUBS/cli999_badid" "$BIN/karambit"; }
+mut_cli_no_runtime() { cp "$STUBS/cli999_unsigned" "$BIN/karambit"; }
+mut_helper_bad_id() { cp "$STUBS/helper_badid" "$BIN/karambit-se-helper"; }
+mut_app_symlink() { mv "$APPS/Karambit.app" "$CASE_DIR/realapp"; ln -s "$CASE_DIR/realapp" "$APPS/Karambit.app"; }
+mut_app_bad_bundle() { /usr/bin/plutil -replace CFBundleIdentifier -string other.bundle.id "$APPS/Karambit.app/Contents/Info.plist"; }
+mut_app_no_gui() { rm -f "$APPS/Karambit.app/Contents/MacOS/karambit-gui"; }
+mut_two_problems() { mut_cli_symlink; mut_app_no_gui; }
+
+case_33_uninstall_proofs() {
+  begin_case "--uninstall refuses every item that fails its proof"
+  proof_case cli_symlink mut_cli_symlink "home/bin/karambit: is a symbolic link"
+  expect "cli_symlink: the link target is still there" test -f "$STUBS/cli999"
+  proof_case cli_other_banner mut_cli_other_banner "does not print 'karambit <version>' for --version"
+  proof_case cli_bad_id mut_cli_bad_id 'code signing identifier'
+  proof_case cli_no_runtime mut_cli_no_runtime 'hardened runtime'
+  proof_case helper_bad_id mut_helper_bad_id "home/bin/karambit-se-helper: does not have the code signing identifier"
+  proof_case app_symlink mut_app_symlink "home/Applications/Karambit.app: is a symbolic link"
+  expect "app_symlink: the target folder survived" test -f "$CASE_DIR/realapp/Contents/MacOS/karambit-gui"
+  proof_case app_bad_bundle mut_app_bad_bundle 'does not have the bundle identifier dev.local.karambit'
+  proof_case app_no_gui mut_app_no_gui 'has no regular file Contents/MacOS/karambit-gui'
+  proof_case two_problems mut_two_problems "home/bin/karambit: is a symbolic link" 'has no regular file Contents/MacOS/karambit-gui'
+  end_case
+}
+
+case_34_uninstall_app_open() {
+  local pid n
+  begin_case "--uninstall refuses while the app is open"
+  install_full 34
+  "$APPS/Karambit.app/Contents/MacOS/karambit-gui" sleep > /dev/null 2>&1 &
+  pid=$!
+  BG_PIDS="$BG_PIDS $pid"
+  n=0
+  while [ "$n" -lt 50 ] && ! /bin/ps -axo comm= | grep -qFx -- "$APPS/Karambit.app/Contents/MacOS/karambit-gui"; do
+    sleep 0.1
+    n=$((n + 1))
+  done
+  expect "the fake GUI process is running" /bin/ps -p "$pid"
+  take_snap
+  run_inst /bin/sh --uninstall
+  expect "open: exit 1" test "$RC" -eq 1
+  expect "open: message" has_err 'Karambit.app is open.'
+  expect "open: fix" has_err '  fix: quit Karambit, then run the uninstall again.'
+  expect "open: Nothing was removed." has_err 'Nothing was removed.'
+  expect "open: snapshot unchanged" snap_same
+  expect "open: the daemon was not stopped" log_lacks 'daemon stop'
+  stop_bg
+  run_inst /bin/sh --uninstall
+  expect "closed: exit 0" rc_zero
+  expect "closed: the app is gone" test ! -e "$APPS/Karambit.app"
+  expect "closed: the CLI is gone" test ! -e "$BIN/karambit"
+  end_case
+}
+
+case_35_uninstall_flag_combinations() {
+  local flag
+  begin_case "--uninstall with another flag is a usage error"
+  install_full 35
+  take_snap
+  for flag in --check --cli-only --require-provenance --update; do
+    run_env /bin/sh "$INSTALL" --uninstall "$flag"
+    expect "--uninstall $flag: exit 2" test "$RC" -eq 2
+    expect "--uninstall $flag: message" has_err '--uninstall cannot be combined with'
+  done
+  run_env /bin/sh "$INSTALL" --version 9.9.9 --uninstall
+  expect "--version --uninstall: exit 2" test "$RC" -eq 2
+  expect "snapshot unchanged" snap_same
+  expect "no stub call" test ! -s "$LOG"
+  end_case
+}
+
+case_36_uninstall_through_stdin() {
+  local sh
+  for sh in /bin/sh /bin/dash; do
+    begin_case "--uninstall with the script on stdin, run by $sh"
+    install_full "36_$(basename "$sh")"
+    STDIN_FILE="$INSTALL"
+    run_env "$sh" -s -- --uninstall
+    STDIN_FILE=/dev/null
+    expect "exit 0" rc_zero
+    expect "the CLI is gone" test ! -e "$BIN/karambit"
+    expect "the app is gone" test ! -e "$APPS/Karambit.app"
+    expect "output: Karambit is removed." out_line 'Karambit is removed.'
+    end_case
+  done
+}
+
+case_37_reinstall_after_uninstall() {
+  begin_case "install again after an uninstall that kept the data"
+  install_full 37
+  put_user_data
+  run_inst /bin/sh --uninstall
+  expect "the uninstall: exit 0" rc_zero
+  : > "$LOG"
+  run_inst /bin/sh
+  expect "the install: exit 0" rc_zero
+  expect "the CLI is installed" cmp -s "$BIN/karambit" "$STUBS/cli999"
+  expect "the app is installed" test -d "$APPS/Karambit.app"
+  expect "the keys folder is still there" test -f "$H/.local/share/karambit/keys/k1"
+  expect "no pin staging (there was no installed CLI)" log_lacks 'helper pin'
+  expect "no staging text" lacks_text 'staging pins'
+  expect "next: nothing" out_line 'Next: nothing. Karambit is ready (try: karambit status).'
+  end_case
+}
+
+# lib_call ARGS...: source the installer without its last line in a /bin/sh child and call a
+# function. The installer holds only function definitions, so sourcing prints nothing.
+lib_call() {
+  sed '$d' "$INSTALL" > "$CASE_DIR/lib.sh"
+  # shellcheck disable=SC2016  # the child shell expands $1 and $@, not this shell
+  run_env /bin/sh -c '. "$1"; shift; NOTHING="Nothing was installed."; "$@"' sh "$CASE_DIR/lib.sh" "$@"
+}
+
+case_38_network_errors() {
+  begin_case "network error texts (net_error) and ver_cmp"
+  new_env 38
+  lib_call net_error 6 file karambit-9.9.9-macos-arm64.tar.gz
+  expect "6: exit 0 (it only prints)" rc_zero
+  expect "6: stdout is empty" test ! -s "$CASE_DIR/out"
+  expect "6: cause names the file" has_err 'karambit-install: error: cannot download karambit-9.9.9-macos-arm64.tar.gz: the host name github.com cannot be resolved (DNS).'
+  expect "6: fix" has_err '  fix: check the network connection, then run the command again.'
+  expect "6: last line" has_err 'Nothing was installed.'
+  lib_call net_error 7 latest
+  expect "7: cause" has_err 'cannot download the checksum file of the latest release: cannot connect to github.com, or the connection timed out.'
+  expect "7: fix names https_proxy" has_err 'Behind a proxy, set https_proxy (curl reads it).'
+  lib_call net_error 28 latest
+  expect "28: cause" has_err 'cannot connect to github.com, or the connection timed out.'
+  lib_call net_error 22 latest
+  expect "22 latest: cause" has_err 'karambit-install: error: no published release was found.'
+  expect "22 latest: fix" has_err 'not marked as a pre-release'
+  lib_call net_error 22 version 9.9.7
+  expect "22 version: cause" has_err 'karambit-install: error: release 9.9.7 was not found.'
+  lib_call net_error 22 file karambit-9.9.9-macos-arm64.tar.gz
+  expect "22 file: cause" has_err 'karambit-9.9.9-macos-arm64.tar.gz was not found on GitHub.'
+  lib_call net_error 35 file x.tar.gz
+  expect "35: cause" has_err 'the TLS connection to github.com failed.'
+  expect "35: fix" has_err 'wrong system clock'
+  lib_call net_error 60 file x.tar.gz
+  expect "60: cause" has_err 'the TLS connection to github.com failed.'
+  lib_call net_error 77 file x.tar.gz
+  expect "77: cause" has_err 'the TLS connection to github.com failed.'
+  lib_call net_error 5 file x.tar.gz
+  expect "5: cause" has_err 'the proxy does not answer.'
+  expect "5: fix" has_err 'correct or unset the proxy variable'
+  lib_call net_error 97 file x.tar.gz
+  expect "97: cause" has_err 'the proxy does not answer.'
+  lib_call net_error 99 file x.tar.gz
+  expect "99: cause" has_err 'the download of x.tar.gz failed (curl exit 99).'
+  expect "99: fix" has_err '  fix: run the command again.'
+  lib_call ver_cmp 12.7 13.0
+  expect "ver_cmp 12.7 13.0 is -1" test "$(cat "$CASE_DIR/out")" = -1
+  lib_call ver_cmp 13.0 13.0
+  expect "ver_cmp 13.0 13.0 is 0" test "$(cat "$CASE_DIR/out")" = 0
+  lib_call ver_cmp 26.2 13.0
+  expect "ver_cmp 26.2 13.0 is 1" test "$(cat "$CASE_DIR/out")" = 1
+  lib_call ver_cmp 9.9 13.0
+  expect "ver_cmp 9.9 13.0 is -1 (numeric, not text)" test "$(cat "$CASE_DIR/out")" = -1
+  end_case
+}
+
+case_39_constants() {
+  local min_conf min_inst min_pack id_conf id_inst id_pack
+  begin_case "constants agree with the build settings"
+  min_conf="$(sed -n 's/.*"minimumSystemVersion": *"\([^"]*\)".*/\1/p' "$REPO/app/src-tauri/tauri.conf.json")"
+  min_inst="$(sed -n 's/^ *MIN_MACOS=\([0-9.]*\).*/\1/p' "$INSTALL")"
+  min_pack="$(sed -n 's/^ *MIN_MACOS=\([0-9.]*\).*/\1/p' "$PACK")"
+  id_conf="$(sed -n 's/^ *"identifier": *"\([^"]*\)".*/\1/p' "$REPO/app/src-tauri/tauri.conf.json")"
+  id_inst="$(sed -n 's/^ *APP_ID=\([A-Za-z0-9.]*\).*/\1/p' "$INSTALL")"
+  id_pack="$(sed -n 's/^ *APP_ID=\([A-Za-z0-9.]*\).*/\1/p' "$PACK")"
+  expect "tauri.conf.json has a minimumSystemVersion" test -n "$min_conf"
+  expect "installer MIN_MACOS equals minimumSystemVersion" test "$min_inst" = "$min_conf"
+  expect "pack-release.sh MIN_MACOS equals minimumSystemVersion" test "$min_pack" = "$min_conf"
+  expect "Package.swift has .macOS(.v${min_conf%%.*})" grep -q "\\.macOS(\\.v${min_conf%%.*})" "$REPO/se-helper/Package.swift"
+  expect "tauri.conf.json has an identifier" test -n "$id_conf"
+  expect "installer APP_ID equals identifier" test "$id_inst" = "$id_conf"
+  expect "pack-release.sh APP_ID equals identifier" test "$id_pack" = "$id_conf"
+  expect "the test fixture bundle id equals identifier" test "$APP_ID_REAL" = "$id_conf"
+  end_case
+}
+
+case_40_pack_new_refusals() {
+  local out
+  begin_case "pack-release.sh refuses a wrong identifier, a wrong bundle id and a newer minimum macOS"
+  new_env 40
+  out="$CASE_DIR/out_pack"
+  run_env /bin/sh "$PACK" --version 9.9.9 --cli "$STUBS/cli999_badid" --helper "$STUBS/helper" --app "$APP999" --out "$out"
+  expect "wrong CLI identifier: exit 1" test "$RC" -eq 1
+  expect "wrong CLI identifier: message" has_err 'code signing identifier of --cli'
+  expect "wrong CLI identifier: nothing written" test ! -e "$out"
+  mkdir -p "$CASE_DIR/app_badhelper"
+  make_app "$CASE_DIR/app_badhelper/Karambit.app" "$STUBS/gui999" "$STUBS/helper_badid"
+  run_env /bin/sh "$PACK" --version 9.9.9 --cli "$STUBS/cli999" --helper "$STUBS/helper_badid" --app "$CASE_DIR/app_badhelper/Karambit.app" --out "$out"
+  expect "wrong helper identifier: exit 1" test "$RC" -eq 1
+  expect "wrong helper identifier: message" has_err 'code signing identifier of --helper'
+  expect "wrong helper identifier: nothing written" test ! -e "$out"
+  mkdir -p "$CASE_DIR/app_badid"
+  make_app "$CASE_DIR/app_badid/Karambit.app" "$STUBS/gui999" "$STUBS/helper" other.bundle.id
+  run_env /bin/sh "$PACK" --version 9.9.9 --cli "$STUBS/cli999" --helper "$STUBS/helper" --app "$CASE_DIR/app_badid/Karambit.app" --out "$out"
+  expect "wrong bundle id: exit 1" test "$RC" -eq 1
+  expect "wrong bundle id: message" has_err 'the bundle identifier of the app is "other.bundle.id", it must be dev.local.karambit'
+  expect "wrong bundle id: nothing written" test ! -e "$out"
+  run_env /bin/sh "$PACK" --version 9.9.9 --cli "$STUBS/cli999_min14" --helper "$STUBS/helper" --app "$APP999" --out "$out"
+  expect "CLI needs macOS 14.0: exit 1" test "$RC" -eq 1
+  expect "CLI needs macOS 14.0: message" has_err 'needs macOS 14.0 or newer. The minimum is 13.0.'
+  expect "CLI needs macOS 14.0: nothing written" test ! -e "$out"
+  mkdir -p "$CASE_DIR/app_min14"
+  make_app "$CASE_DIR/app_min14/Karambit.app" "$STUBS/gui999_min14" "$STUBS/helper"
+  run_env /bin/sh "$PACK" --version 9.9.9 --cli "$STUBS/cli999" --helper "$STUBS/helper" --app "$CASE_DIR/app_min14/Karambit.app" --out "$out"
+  expect "GUI needs macOS 14.0: exit 1" test "$RC" -eq 1
+  expect "GUI needs macOS 14.0: message" has_err 'karambit-gui needs macOS 14.0 or newer'
+  expect "GUI needs macOS 14.0: nothing written" test ! -e "$out"
+  mkdir -p "$CASE_DIR/app_helper_min14"
+  make_app "$CASE_DIR/app_helper_min14/Karambit.app" "$STUBS/gui999" "$STUBS/helper_min14"
+  run_env /bin/sh "$PACK" --version 9.9.9 --cli "$STUBS/cli999" --helper "$STUBS/helper_min14" --app "$CASE_DIR/app_helper_min14/Karambit.app" --out "$out"
+  expect "helper needs macOS 14.0: exit 1" test "$RC" -eq 1
+  expect "helper needs macOS 14.0: message" has_err 'helper_min14 needs macOS 14.0 or newer'
+  expect "helper needs macOS 14.0: nothing written" test ! -e "$out"
+  end_case
+}
+
+case_41_help_text() {
+  begin_case "--help shows the one-line command, the flags and the paths"
+  new_env 41
+  run_env /bin/sh "$INSTALL" --help
+  expect "exit 0" rc_zero
+  expect "one-line command" has_out 'curl -fsSL https://karambit.carbonx1.in/install.sh | sh'
+  expect "flag pass-through" has_out 'curl -fsSL https://karambit.carbonx1.in/install.sh | sh -s -- --cli-only'
+  for flag in --check --cli-only --version --require-provenance --update --uninstall; do
+    expect "flag $flag" has_out "$flag"
+  done
+  expect "KARAMBIT_BIN_DIR" has_out 'KARAMBIT_BIN_DIR'
+  expect "KARAMBIT_APP_DIR" has_out 'KARAMBIT_APP_DIR'
+  expect "no sudo, no vault delete" has_out 'never uses sudo'
+  expect "the vault is kept" has_out 'never deletes your vault'
+  end_case
+}
+
+case_42_colour() {
+  begin_case "colour only on a terminal, without NO_COLOR, and when TERM is not dumb"
+  new_env 42a
+  XENV=(TERM=xterm-256color)
+  run_env /usr/bin/script -q /dev/null /bin/sh "$INSTALL"
+  expect "terminal: exit 0" rc_zero
+  expect "terminal: the output has an ESC byte" has_esc
+  expect "terminal: the install worked" cmp -s "$BIN/karambit" "$STUBS/cli999"
+  new_env 42b
+  XENV=(TERM=xterm-256color NO_COLOR=1)
+  run_env /usr/bin/script -q /dev/null /bin/sh "$INSTALL"
+  expect "NO_COLOR: exit 0" rc_zero
+  expect "NO_COLOR: no ESC byte" no_esc
+  expect "NO_COLOR: the install worked" cmp -s "$BIN/karambit" "$STUBS/cli999"
+  new_env 42c
+  XENV=(TERM=dumb)
+  run_env /usr/bin/script -q /dev/null /bin/sh "$INSTALL"
+  expect "TERM=dumb: no ESC byte" no_esc
+  new_env 42d
+  XENV=(TERM=xterm-256color)
+  run_env /bin/sh "$INSTALL"
+  expect "no terminal: no ESC byte" no_esc
+  end_case
+}
+
+# transcript: one fresh install with the script text on stdin of sh, as `curl | sh` does. The
+# scratch home is shown as $HOME. The TEST MODE line on stderr is the only difference from
+# what a user sees.
+transcript() {
+  new_env transcript
+  XENV=("KARAMBIT_BIN_DIR=$H/.local/bin" "SHELL=/bin/zsh")
+  STDIN_FILE="$INSTALL"
+  run_env /bin/sh
+  STDIN_FILE=/dev/null
+  echo "--- stdout ---"
+  # shellcheck disable=SC2016  # the literal $HOME is the replacement text
+  sed -e "s|$H|\$HOME|g" "$CASE_DIR/out"
+  echo "--- stderr ---"
+  # shellcheck disable=SC2016  # the literal $HOME is the replacement text
+  sed -e "s|$REL|<test release directory>|g" -e "s|$H|\$HOME|g" "$CASE_DIR/err"
+  echo "--- exit code: $RC ---"
+}
+
 setup
+if [ "$TRANSCRIPT" = 1 ]; then
+  transcript
+  exit 0
+fi
 case_01_fresh_install
 case_02_check_empty
 case_03_bad_checksum
@@ -868,6 +1594,27 @@ case_18_argument_checks
 case_19_pack_refusals
 case_20_suffix_versions
 case_21_relative_paths
+case_22_stdin_install
+case_23_flags_through_stdin
+case_24_path_note
+case_25_next_line
+case_26_verified_line
+case_27_status_failure
+case_28_machine_checks
+case_29_uninstall_full
+case_30_uninstall_cli_only
+case_31_uninstall_nothing_installed
+case_32_uninstall_daemon_stop_fails
+case_33_uninstall_proofs
+case_34_uninstall_app_open
+case_35_uninstall_flag_combinations
+case_36_uninstall_through_stdin
+case_37_reinstall_after_uninstall
+case_38_network_errors
+case_39_constants
+case_40_pack_new_refusals
+case_41_help_text
+case_42_colour
 
 echo
 echo "$PASSED passed, $FAILED failed"
