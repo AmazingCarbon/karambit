@@ -46,10 +46,57 @@ All notable changes to Karambit are listed here. The format follows
   agent's lease. A use is served by one lease and scopes are never combined. `karambit lease revoke NAME --to AGENT`
   ends one; without `--to` it ends all. The app lists each temporary access with its own End button.
 - App: an Edit button for secrets (name, value and access) and "Rename or move" in the folder menu.
+- `install.sh` runs a preflight before any build step. It checks Rust (against the minimum version),
+  Swift, `codesign`, and Node and npm for the app, and lists every problem with its fix.
+  `./install.sh --check` runs only the preflight and builds and writes nothing.
+  `./install.sh --help` prints the usage.
+- `./install.sh --cli-only` installs the CLI and the helper without the app and without Node.
+  It does not build or update the app, so the preflight refuses it when the app is installed:
+  the app would stay on the old build while the CLI, the daemon and the helper change.
+- `install.sh` and the release installer print the line to add when the bin directory is not on
+  `PATH`, for zsh, bash or fish, and the full path of the next command. They do not edit shell files.
+- `rust-version = "1.95"` in the three `Cargo.toml` files. The code uses `try_update`, stable since Rust 1.95.
 - App: the secret list refreshes by itself every 2 seconds while the window is visible, so changes
   made from the CLI show without a restart. A failed read keeps the last list and retries with back-off.
+- A one-command installer, the release asset `karambit-install.sh`. It runs on macOS 13.0 or later on
+  Apple Silicon only, needs no Rust, Xcode or Node, and installs to the same places as `install.sh`.
+  It never uses `sudo` and never edits shell files. It checks the SHA-256 of the download against
+  `SHA256SUMS` from the same release, and, when `gh` is installed and signed in, the build provenance
+  (`--require-provenance` stops when it cannot be checked). It also checks the tarball entries and the
+  code signatures. It does not prove who made the release. Flags: `--check`, `--cli-only`,
+  `--version X`, `--require-provenance`, `--update` and `--uninstall`. Pass a flag after `sh -s --`.
+- The short install address `https://karambit.carbonx1.in/install.sh`. The project site redirects it
+  to `karambit-install.sh` in the latest release and holds no copy of the script. The strict command
+  with no site in the path is `curl --proto '=https' --tlsv1.2 -fsSL
+  https://github.com/AmazingCarbon/karambit/releases/latest/download/karambit-install.sh | sh`.
+  The short command adds the site host as one more party that can choose which script runs; see the
+  [threat model](docs/threat-model.md#release-installer-and-updater).
+- Installer output: four numbered steps with one result line for the checksum, the provenance, the
+  contents and the signatures, then a final block with the version, the paths, which checks were done
+  and the next command (`karambit init --paper` on a first install, `karambit helper pin` after pin
+  staging). An error prints the cause and a `fix:` line. The installer refuses an Intel Mac, another
+  system, a root user and a macOS older than 13.0, and gives the reason. A failed download gives the
+  cause and the fix. Color is used only on a terminal and not with `NO_COLOR`.
+- `--uninstall` of the release installer removes the CLI, the helper and the app. It keeps the vault
+  and all other data and prints where the data is. It proves that each file is a Karambit file before
+  it changes anything, stops the daemon first, refuses while the app is open, and never uses `sudo`.
+  When pins or a vault exist, it prints how to reinstall the removed version and update.
+  `--help` also shows the direct GitHub command.
+- `karambit update` and `karambit update --check` install the latest release, or print one line about it.
+  `--version X` and `--require-provenance` pass through to the installer. Both commands are human-only:
+  an agent or an SSH caller is refused. `update` runs the installer that is built into the `karambit`
+  binary and downloads data only, not a script. There is no automatic update and no background check.
+- A release workflow (`.github/workflows/release.yml`). A `v*` tag push builds the files on a
+  GitHub-hosted runner, creates build provenance attestations and a draft release that the owner
+  publishes by hand. The binaries are ad-hoc signed and are not notarized. See `docs/releasing.md`.
+- `install.sh` and the release installer share one activation script, `scripts/activate.sh`, with the
+  same pin ordering and the same final output. `./install.sh --dist DIR` writes the release files into `DIR` and installs nothing.
+- `scripts/test-install.sh` tests the installer, the packer and the activation script offline.
+  CI runs it.
 
 ### Fixed
+
+- The release installer preserves first-use pins during updates and rolls back a refused build before replacing the app.
 
 - Secrets keep full-size access labels, folder titles and wrapping filters when the side panel opens.
   At 900 px and below, the panel overlays the list instead of squeezing it.

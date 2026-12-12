@@ -473,6 +473,9 @@ pub fn request(p: &Paths, req: &Req) -> Result<Value> {
     BufReader::new(s).read_line(&mut out)?;
     let v: Value = serde_json::from_str(out.trim()).context("daemon: bad response")?;
     if let Some(e) = v.get("error").and_then(Value::as_str) {
+        if v["code"] == "no_vault" {
+            return Err(crate::VaultNotInitialized { root: p.root.clone() }.into());
+        }
         bail!("{e}");
     }
     Ok(v)
@@ -1701,6 +1704,8 @@ fn serve_connection(p: Paths, st: Arc<Ctx>, mut c: UnixStream, me_uid: libc::uid
                             st.lock().unwrap().last_activity = Some(Instant::now());
                             return;
                         }
+                        Err(e) if e.is::<crate::VaultNotInitialized>() =>
+                            json!({"error": format!("{e:#}"), "code": "no_vault"}),
                         Err(e) => json!({"error": format!("{e:#}")}),
                     }
                 },
@@ -4044,12 +4049,12 @@ fn portal_grant_plan(p: &Paths, st: &Mutex<State>, portal: &str, accounts: &[Str
     accounts.dedup();
     let scope = resolved_grant_limits(grantee, hours, scope)?;
     let cfg = store::load_config(p)?;
-    let pc = cfg.sso_portals.get(portal).ok_or_else(|| anyhow!("no SSO portal named {portal:?} (see `karambit aws sso portals`)"))?;
+    let pc = cfg.sso_portals.get(portal).ok_or_else(|| anyhow!("no SSO portal named {portal:?} (see `karambit sso ls`)"))?;
     let (portal, start_url, region, session_revision, registered, mut regs) = {
         let g = st.lock().unwrap();
         let session = g.sso.get(portal).ok_or_else(|| portal_gone(&g, portal))?;
         if session.limit_passed() || session.start_url != pc.start_url || session.region != pc.region {
-            bail!("AWS SSO portal {portal} must be signed in again: sign in from the Karambit app, or run `karambit aws sso login {portal}`");
+            bail!("AWS SSO portal {portal} must be signed in again: sign in from the Karambit app, or run `karambit login {portal}`");
         }
         let regs: Vec<crate::sso::SsoReg> = g.sso_profiles.values().filter(|r| session.serves(&r.profile)).cloned().collect();
         // Text below uses the daemon's own record of the portal, not the request string.
@@ -5014,7 +5019,7 @@ fn handle_effect(p: &Paths, st: &Ctx, peer: agent::Peer, req: Req, http_port: u1
                 (g.sso_profiles.get(&name).cloned(), g.binding(&name)?)
             };
             let Some(reg) = reg else {
-                bail!("{name} isn't active in an AWS SSO session: sign in to its portal in the Karambit app, or run `karambit aws sso login` in a terminal");
+                bail!("{name} isn't active in an AWS SSO session: sign in to its portal in the Karambit app, or run `karambit login` in a terminal");
             };
             validate_sso_registration(&reg)?;
             if peer.caller.is_agent() && !reg.agent_allowed
@@ -5093,7 +5098,7 @@ fn reg_portal(g: &State, name: &str) -> Result<String> {
 fn portal_gone(g: &State, portal: &str) -> anyhow::Error {
     match g.sso_ended.get(portal) {
         Some(e) => anyhow!(crate::sso::SessionEnded { portal: portal.to_string(), why: e.why.clone(), limit: e.limit }),
-        None => anyhow!("AWS SSO portal {portal} is signed out: sign in from the Karambit app, or run `karambit aws sso login {portal}`"),
+        None => anyhow!("AWS SSO portal {portal} is signed out: sign in from the Karambit app, or run `karambit login {portal}`"),
     }
 }
 

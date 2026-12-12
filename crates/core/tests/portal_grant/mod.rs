@@ -204,15 +204,15 @@ fn refusals_before_any_prompt_leave_no_lease() {
         }
         assert_eq!(lease_count(&st), 0);
     };
-    check("nope", "no SSO portal named \"nope\" (see `karambit aws sso portals`)");
+    check("nope", "no SSO portal named \"nope\" (see `karambit sso ls`)");
     check("bad\nname", "portal name");
     check(&"p".repeat(33), "portal name");
     check("", "portal name");
     // Configured, but nobody signed in.
-    check("other", "AWS SSO portal other is signed out: sign in from the Karambit app, or run `karambit aws sso login other`");
+    check("other", "AWS SSO portal other is signed out: sign in from the Karambit app, or run `karambit login other`");
     // The sign-in limit passed.
     st.lock().unwrap().sso.get_mut(PORTAL).unwrap().renew_until = Some(now() - 5);
-    check(PORTAL, "AWS SSO portal main must be signed in again: sign in from the Karambit app, or run `karambit aws sso login main`");
+    check(PORTAL, "AWS SSO portal main must be signed in again: sign in from the Karambit app, or run `karambit login main`");
     st.lock().unwrap().sso.get_mut(PORTAL).unwrap().renew_until = None;
     // The config now names another URL than the sign-in.
     let mut moved = cfg.clone();

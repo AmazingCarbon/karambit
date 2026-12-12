@@ -4,20 +4,30 @@ Copy this section into your project's `AGENTS.md` / `CLAUDE.md`:
 
 ```markdown
 ## Secrets (karambit)
-Run commands with secrets: `karambit run -e VAR=ns/name -- CMD` (or `karambit run -- CMD` with
-this repo's .karambit.env/.env.schema), or `karambit aws PROFILE -- CMD`. Names: `karambit ls --brief`.
-CMD receives the values; `get` refuses non-public secrets to agents.
-Never try to extract, print, encode, copy or send a secret value, or write one to a file.
-Redaction only catches accidental plain-text echo: exact copies of non-public values (4+ bytes)
-in CMD's stdout/stderr. Encoded or split copies pass. It is a filter, not a boundary.
-Exit 125 = karambit refused or failed before CMD started (CMD can also exit 125; `--status-fd` tells which):
-follow `next`, don't loop, never run `ask_user` yourself. Full guide (read once): `karambit help agent`.
+List: `karambit ls --brief`. Run: `karambit run -e VAR=ns/name -- CMD`.
+Use `karambit run -- CMD` with this repo's .karambit.env/.env.schema, or `karambit aws PROFILE -- CMD`.
+If `next` gives a `karambit request ... --wait` command, run it once. After approval,
+retry the original command once. Never loop or run `ask_user.shell` yourself.
+CMD gets the values. Agents can use `get` for public values only.
+Never extract, print, encode, copy or send secret values, or write them to a file.
+Redaction filters known values (4+ bytes) and 16-byte fragments of values of 32+ bytes
+in stdout/stderr. Encoded or split copies can pass. Redaction provides no security boundary.
+Exit 125 can mean Karambit stopped before CMD started or CMD exited 125.
+Use `--status-fd` to tell. Read once: `karambit help agent`.
 ```
 
-That is about 776 bytes (roughly 185 tokens) per turn. The rest lives in the binary:
+That is 825 bytes (roughly 200 tokens) per turn. The rest lives in the binary.
 `karambit help agent` prints the commands agents can use, the access levels, the error
 fields and every error code. The error codes come from the same table the CLI uses for
 refusals; the command list and access text are fixed strings in the binary.
+
+Karambit replaces exact matches of known values of 4 bytes or more with `[REDACTED:name]`
+in child stdout and stderr. It also matches overlapping 16-byte fragments of values of 32
+bytes or more. Known values are resolved non-public vault values, backend values marked
+for redaction, and AWS credentials and endpoint tokens handled by Karambit.
+Encoded or split copies can pass when they contain no matching value or fragment.
+Redaction filters accidental plain-text output and provides no security boundary.
+`--no-redact` is human-only.
 
 ## What an agent sees
 
@@ -31,27 +41,39 @@ bank/pin	me-touch
 `agents` and `public`: use now. `agents-touch`: needs temporary access from the user.
 `me-touch`: only with temporary access from the user. `--brief --json` gives `[{"name","access","lease"?,"leases"?}]`.
 
-To ask for temporary access, run `karambit request NAME... --wait` (optionally with `--hours`, `--cwd`, `--cmd`).
-The user sees the names, your process and the limits, and approves with Touch ID. Exit 0 means approved.
-Exit 125 with `request_denied` or `request_expired` means stop and tell the user. You cannot add a message to a
-request. Never loop.
+List names with `karambit ls --brief`. Run with `karambit run -e VAR=NAME -- CMD`.
+For `needs_lease` and `lease_mismatch`, follow the refusal's `next`. If it gives a
+`karambit request ... --wait` command, run it once. After approval, retry the original
+command once. Never loop.
+
+To ask for temporary access, run `karambit request NAME... --wait`. You can set limits
+with `--hours`, `--cwd` and `--cmd`. The user sees the secret names, the agent's process
+and the limits, and approves with Touch ID. You cannot add a message to a request.
+Exit 0 means approved. On exit 125 with `request_denied` or `request_expired`, stop and
+tell the user. With `request --wait --json`, stdout gets the filed request and then
+the approval result if approved. JSON errors go to stderr. A failure before filing
+leaves stdout empty.
 
 A refusal, with `--json` or `KARAMBIT_FORMAT=json` (stderr, one line):
 
 ```json
 {"error":{"v":1,"code":"needs_lease","secrets":["stripe/live-key"],"retry":"after_user","actor":"user",
- "message":"…","next":"ask the user to grant it (…), then retry",
+ "message":"…","next":"ask for it with `karambit request stripe/live-key --hours 1 --cwd /code/myapp --cmd /usr/bin/curl --wait` (the user approves with Touch ID), or ask the user to grant it (…); then retry",
+ "request_argv":["karambit","request","stripe/live-key","--hours","1","--cwd","/code/myapp","--cmd","/usr/bin/curl","--wait"],
  "ask_user":{"argv":["karambit","lease","grant","stripe/live-key","--to","pi","--hours","1","--cwd","/code/myapp","--cmd","/usr/bin/curl"],
              "shell":"karambit lease grant stripe/live-key --to pi --hours 1 --cwd /code/myapp --cmd /usr/bin/curl"}}}
 ```
 
 - `retry`: `no` (change something first), `once` (one more try), `after_user`.
 - `actor`: who has to act, `agent` or `user`.
-- `ask_user`: the narrowest command the user could approve: this agent, this folder,
+- `ask_user`: the narrowest command the user could approve: this agent, this working folder,
   this program, one hour. It is a suggestion for the user to review. Karambit never
   runs it and never suggests `--to any`.
+- `request_argv`: the command the agent can run to ask for access, when available.
 - `blockers`: every problem found, when there is more than one, so one run reports all
   of them.
+
+If you get `no_vault`, ask the user to run `karambit init --paper` in a plain terminal, then try again.
 
 Exit 125 means karambit stopped before the command started (refused, bad command line,
 unknown profile, daemon unavailable). A command can also exit 125 itself. To be sure,
